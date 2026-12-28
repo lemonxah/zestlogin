@@ -49,7 +49,7 @@ toml = "1.2.3"
 toml_edit = "0.25.22"
 zeroize = { version = "1.9.2", features = ["serde"] }
 zeroizing-alloc = "0.1.1"
-zestwall-engine = { path = "../zestshell/crates/wallpaper-engine" }
+zestwall-engine = { git = "https://github.com/lemonxah/zestshell", rev = "90c95acc3c3434dd467884428d657cb31c1bf38a" }
 
 [dev-dependencies]
 iced_test = "0.14.0"

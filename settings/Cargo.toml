@@ -19,7 +19,7 @@ tokio = { version = "1.55.0", features = ["io-util", "macros", "process", "rt", 
 toml = "1.2.3"
 zbus = { version = "6.9.0", default-features = false, features = ["service", "tokio"] }
 zestlogin = { path = ".." }
-zestwall-engine = { path = "../../zestshell/crates/wallpaper-engine" }
+zestwall-engine = { git = "https://github.com/lemonxah/zestshell", rev = "90c95acc3c3434dd467884428d657cb31c1bf38a" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

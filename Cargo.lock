@@ -5521,6 +5521,7 @@ dependencies = [
 [[package]]
 name = "zestwall-engine"
 version = "0.1.0"
+source = "git+https://github.com/lemonxah/zestshell?rev=90c95acc3c3434dd467884428d657cb31c1bf38a#90c95acc3c3434dd467884428d657cb31c1bf38a"
 dependencies = [
  "image",
  "serde",
