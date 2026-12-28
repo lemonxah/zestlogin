@@ -1,0 +1,33 @@
+[package]
+name = "zestlogin-compositor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+description = "Wayland compositor of the zestlogin login screen"
+repository = "https://github.com/lemonxah/zestlogin"
+
+[[bin]]
+name = "zestlogin-compositor"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+calloop = { version = "0.14.0", features = ["signals"] }
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+smithay = { version = "0.7.1", default-features = false, features = [
+    "backend_drm",
+    "backend_egl",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "renderer_gl",
+    "renderer_multi",
+    "wayland_frontend",
+] }
+smithay-drm-extras = { version = "0.1.0", default-features = false }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "std"] }
+zestlogin = { path = ".." }

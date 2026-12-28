@@ -1,0 +1,818 @@
+import json
+import os
+import shlex
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from machine import SOURCE, Machine, overlay, prepare
+
+SEATED = "loginctl list-sessions -j | jq -r '.[] | select(.seat == \"seat0\") | .user + \" \" + .class'"
+GREET = "pgrep -u zestlogin -f '^/usr/bin/zestlogin greet$'"
+GREETER = f"{GREET} > /dev/null && {SEATED}"
+MESSAGES = "sudo journalctl -b -t zestlogin -t zestsecrets --no-pager | grep -vE 'DEBUG|Hyprland!|YY|UU|UJ' | tail -30"
+
+
+START = time.monotonic()
+
+
+def step(machine, text):
+    print(f"{time.monotonic() - START:5.1f} s  {machine.name}: {text}", flush=True)
+
+
+def solid(width, height, pixel):
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = (b"\0" + bytes(pixel) * width) * height
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def colour(picture, x, y):
+    command = ["magick", str(picture), "-format", f"%[fx:round(255*p{{{x},{y}}}.r)] %[fx:round(255*p{{{x},{y}}}.g)] %[fx:round(255*p{{{x},{y}}}.b)]", "info:"]
+    return [int(part) for part in subprocess.run(command, capture_output=True, check=True, text=True).stdout.split()]
+
+
+def close(found, wanted):
+    return all(abs(one - other) < 14 for one, other in zip(found, wanted))
+
+
+def greeter(machine):
+    machine.wait("the login screen", GREETER, lambda output: "zestlogin greeter" in output)
+    time.sleep(2)
+
+
+def install_package(machine, variable):
+    package = os.environ.get(variable)
+    if package:
+        name = f"/tmp/{variable.lower()}.pkg.tar.zst"
+        machine.run(f"cat > {name}", text=Path(package).read_bytes())
+        machine.run(f"sudo pacman -U --noconfirm --noprogressbar {name}")
+    return package
+
+
+def install(machine):
+    if not install_package(machine, "ZESTLOGIN_PACKAGE"):
+        for file in ("target/release/zestlogin", "target/release/zestlogin-compositor", "target/release/zestlogin-settings", "data", "pkg/stage.sh", "README.md"):
+            machine.copy(SOURCE / file, f"source/{file}")
+        machine.run("sudo source/pkg/stage.sh /usr && sudo systemd-sysusers zestlogin.conf && sudo systemd-tmpfiles --create zestlogin.conf && sudo systemctl daemon-reload")
+
+
+def install_zestsecrets(machine):
+    if not install_package(machine, "ZESTSECRETS_PACKAGE"):
+        for file in ("target/release/zestsecrets", "target/release/libpam_zestsecrets.so", "zestsecrets/data", "zestsecrets/README.md", "pkg/stage-zestsecrets.sh"):
+            machine.copy(SOURCE / file, f"source/{file}")
+        machine.run("sudo source/pkg/stage-zestsecrets.sh /usr")
+    machine.run("sudo systemctl --global enable zestsecrets")
+
+
+def begin(machine):
+    machine.run("sudo systemctl enable zestlogin && sudo systemctl start zestlogin")
+    greeter(machine)
+
+
+def end_session(machine, user):
+    machine.run(f"sudo pkill -u {user} -x Hyprland; sudo pkill -u {user} -x start-hyprland || true")
+    greeter(machine)
+
+
+def login(machine):
+    begin(machine)
+    machine.picture("1-greeter")
+    machine.type("apple")
+    machine.press("ret")
+    time.sleep(3.5)
+    machine.picture("2-wrong")
+    assert "tester user" not in machine.run(SEATED), "a wrong password was accepted"
+    step(machine, "a wrong password is refused")
+
+    machine.type("orange")
+    machine.picture("3-typed")
+    machine.press("ret")
+    machine.wait("the session", SEATED, lambda output: "tester user" in output and "zestlogin" not in output)
+    machine.wait("Hyprland of the user", "pgrep -u tester -x Hyprland")
+    time.sleep(1.5)
+    machine.picture("4-session")
+    environment = machine.run("tr '\\0' '\\n' < /proc/$(pgrep -u tester -x Hyprland | head -1)/environ")
+    for wanted in ("XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=Hyprland", "HOME=/home/tester"):
+        assert wanted in environment.split("\n"), f"{wanted} is missing in\n{environment}"
+    assert "ZESTLOGIN" not in environment, environment
+    left = machine.run("ps -u zestlogin -o cgroup=,args= | grep /session- || true")
+    assert left == "", f"programs of the login screen are left:\n{left}"
+    assert 'user = "tester"' in machine.run("sudo cat /var/lib/zestlogin/state/last.toml")
+    step(machine, "the right password starts Hyprland")
+
+    process = "/proc/$(pgrep -u tester -x Hyprland | head -1)"
+    groups = lambda command: sorted(machine.run(command).split())
+    assert groups(f"grep ^Groups: {process}/status | cut -f2") == groups("id -G tester"), "groups are missing"
+    assert machine.run(f"cat {process}/loginuid") == machine.run("id -u tester")
+    assert machine.run("stat -c '%U %a' /dev/tty1") == "tester 600"
+    step(machine, "the session has the groups, the login id and the console of the user")
+
+    service = "/proc/$(systemctl show -P MainPID zestlogin)/exe"
+    machine.run("sudo cp /usr/bin/zestlogin /usr/bin/zestlogin.new && sudo mv /usr/bin/zestlogin.new /usr/bin/zestlogin")
+    assert "deleted" in machine.run(f"sudo readlink {service}")
+    end_session(machine, "tester")
+    assert machine.run(f"sudo readlink {service}") == "/usr/bin/zestlogin"
+    step(machine, "the login screen returns after the session, in the version that was installed meanwhile")
+
+    machine.type("orange")
+    machine.press("ret")
+    machine.wait("Hyprland of the user", "pgrep -u tester -x Hyprland")
+    machine.run("sudo systemctl stop zestlogin")
+    machine.wait("the session to end", SEATED + "; pgrep -x Hyprland; echo done", lambda output: output == "done", 15)
+    assert machine.run("systemctl show -P Result zestlogin") == "success"
+    step(machine, "stopping the service ends the session")
+
+
+def others(machine):
+    machine.run("cat > red.png", text=solid(320, 180, (200, 20, 20)))
+    machine.run("printf 'accent = \"#7fe0a0\"\\nbackground = \"#0c1a12\"\\n' > green.toml && zestlogin look --theme green.toml --background red.png")
+    begin(machine)
+    red, green, blue = colour(machine.picture("1-look"), 1300, 450)
+    assert red > 150 and green < 60 and blue < 60, f"the background is not shown: {red} {green} {blue}"
+    step(machine, "the background of the user is shown")
+    machine.press("f3")
+    time.sleep(0.8)
+    machine.picture("2-other-user")
+    machine.type("lemon")
+    machine.press("ret")
+    machine.wait("the session of the other user", SEATED, lambda output: "olga user" in output)
+    step(machine, "another user can log in")
+    end_session(machine, "olga")
+    machine.picture("3-last-user")
+
+    machine.run("sudo chmod -x /usr/lib/zestlogin/compositor && sudo systemctl restart zestlogin")
+    machine.wait("the text login", "pgrep -u zestlogin -f '^zestlogin text'")
+    time.sleep(1)
+    machine.picture("4-text-login")
+    machine.type("tester")
+    machine.press("ret")
+    time.sleep(1)
+    machine.type("orange")
+    machine.press("ret")
+    machine.wait("the text session", SEATED, lambda output: "tester user" in output)
+    step(machine, "a compositor that does not start gives a text login that works")
+
+
+ASK = """
+import json, socket, struct, subprocess, sys
+ours, theirs = socket.socketpair()
+subprocess.Popen(["zestlogin", "worker", "unlock"], stdin=theirs, stdout=subprocess.DEVNULL)
+theirs.close()
+link = ours.makefile("rwb")
+def send(message):
+    data = json.dumps(message).encode()
+    link.write(struct.pack("=I", len(data)) + data)
+    link.flush()
+def receive():
+    head = link.read(4)
+    return json.loads(link.read(struct.unpack("=I", head)[0])) if len(head) == 4 else "nothing"
+user, *passwords = sys.argv[1:]
+send({"begin": {"user": user}})
+news = receive()
+print(json.dumps(news))
+for password in passwords:
+    if news == "nothing":
+        break
+    send({"answer": {"text": password}})
+    news = receive()
+    print(json.dumps(news))
+"""
+
+
+def lock(machine):
+    machine.run("cat > dark.png", text=solid(320, 180, (30, 60, 90)))
+    machine.run("zestlogin look --background dark.png")
+    configure(machine, 'monitor = "Virtual-1"\n')
+    begin(machine)
+    machine.type("orange")
+    machine.press("ret")
+    machine.wait("Hyprland of the user", "pgrep -u tester -x Hyprland")
+    environment = "export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_CURRENT_DESKTOP=Hyprland DESKTOP_SESSION=hyprland; export WAYLAND_DISPLAY=$(ls $XDG_RUNTIME_DIR | grep -E '^wayland-[0-9]+$' | head -1); "
+    machine.wait("the display of the session", "ls /run/user/$(id -u) | grep -E '^wayland-[0-9]+$'")
+    time.sleep(2)
+    is_locked = lambda: machine.run(environment + "hyprctl -i 0 locked").startswith("true")
+    running = "pgrep -u tester -f '^zestlogin lock$'"
+
+    def start():
+        machine.run(environment + "nohup setsid zestlogin lock > lock.log 2>&1 < /dev/null &")
+        machine.wait("the lock", environment + "hyprctl -i 0 locked", lambda output: output.startswith("true"), 15)
+        time.sleep(2)
+
+    def opened():
+        machine.wait("the session to open", environment + "hyprctl -i 0 locked", lambda output: output.startswith("false"), 10)
+        machine.wait("the lock to end", f"{running}; pgrep -u tester -f '[w]orker unlock'; echo done", lambda output: output == "done", 5)
+
+    machine.run("sudo mv /usr/lib/pam.d/zestlogin-lock /tmp")
+    refused = machine.run(environment + "zestlogin lock", check=False)
+    assert "zestlogin-lock" in refused and not is_locked(), refused
+    machine.run("sudo mv /tmp/zestlogin-lock /usr/lib/pam.d")
+    step(machine, "without the PAM file the screen is not locked and the reason is told")
+
+    start()
+    assert has_panel(machine.picture("1-locked")), "the lock screen is not shown"
+    second = machine.run(environment + "zestlogin lock; echo ended with $?")
+    assert "ended with 1" in second and is_locked(), second
+    step(machine, "the screen is locked, and a second lock is refused")
+
+    machine.type("apple")
+    machine.press("ret")
+    time.sleep(3.5)
+    machine.picture("2-wrong")
+    assert is_locked(), "a wrong password opens the session"
+    failures = lambda: int(machine.run("sudo faillock --user tester | grep -c ' V$' || true"))
+    assert failures() == 1, f"one wrong password counts as {failures()}"
+    for key in ("ret", "ret", "ret", "esc"):
+        machine.press(key)
+    time.sleep(3)
+    assert is_locked(), "no password opens the session"
+    assert failures() == 1, "Enter without a password counts as a wrong password"
+    machine.type("orange")
+    machine.press("ret")
+    opened()
+    assert failures() == 0, "the wrong password is still counted"
+    step(machine, "a wrong password is refused and the right one opens the session")
+
+    two_monitors(machine)
+    time.sleep(1)
+    start()
+    where = lambda name: [has_panel(machine.picture(f"{name}-{number}", number)) for number in (0, 1)]
+    assert where("3-two") == [True, False], "the password field is not on the wanted monitor alone"
+    assert close(colour(machine.picture("3-side", 1), 640, 400), (30, 60, 90)), "the second monitor is not covered"
+    machine.type("ora")
+    one_monitor(machine)
+    time.sleep(1.5)
+    two_monitors(machine)
+    time.sleep(2)
+    assert is_locked() and where("4-again") == [True, False], "the lock does not follow the monitors"
+    assert close(colour(machine.picture("4-side", 1), 640, 400), (30, 60, 90)), "a monitor that is connected later is not covered"
+    machine.type("nge")
+    machine.press("ret")
+    opened()
+    step(machine, "monitors can come and go while the screen is locked")
+
+    start()
+    machine.run(f"kill -9 $({running})")
+    time.sleep(1)
+    machine.type("orange")
+    machine.press("ret")
+    time.sleep(2)
+    assert is_locked(), "the session is open after the lock was killed"
+    assert failures() == 0, "a killed lock counts as a wrong password"
+    step(machine, "the session stays locked when the lock is killed")
+
+    ask = lambda *words: machine.run(f"python3 - {' '.join(words)} 2>> refused.log", text=ASK.encode()).splitlines()
+    question = '{"ask": {"secret": true, "prompt": "Password: "}}'
+    answers = {words: ask(*words) for words in (("tester", "orange"), ("olga", "orange"), ("root", "orange"))}
+    assert answers["tester", "orange"] == [question, '"accepted"'], answers
+    assert answers["olga", "orange"] == answers["root", "orange"] == ['"nothing"'], f"the password of another user is asked: {answers}"
+    assert machine.run("grep -c 'only the user of the session' refused.log") == "2"
+    step(machine, "only the password of the own user opens the lock")
+
+
+def restart(machine):
+    begin(machine)
+    before = machine.run(GREET)
+    machine.run(f"sudo kill -9 {before.split()[0]}")
+    machine.wait("a new login screen", GREET, lambda output: output not in ("", before))
+    greeter(machine)
+    step(machine, "the login screen returns after a crash")
+
+    before = machine.run("cat /proc/sys/kernel/random/boot_id")
+    machine.press("f11")
+    time.sleep(0.4)
+    machine.picture("1-confirm")
+    machine.press("f11")
+    machine.boot(before)
+    uptime = machine.run("cut -d' ' -f1 /proc/uptime")
+    step(machine, f"the machine is back, started {uptime} s ago")
+    greeter(machine)
+    machine.picture("2-after-restart")
+    step(machine, "F11 twice restarts, and the login screen is shown at start")
+
+
+def configure(machine, text):
+    machine.run("sudo mkdir -p /etc/zestlogin && sudo tee /etc/zestlogin/config.toml > /dev/null", text=text.encode())
+
+
+def difference(before, after, panel):
+    command = ["magick", str(before), str(after), "-compose", "difference", "-composite", "-chop", f"{panel}x0+0+0", "-threshold", "12%", "-trim", "-format", "%w %h %X %Y %[fx:mean]", "info:"]
+    width, height, x, y, mean = subprocess.run(command, capture_output=True, check=True, text=True).stdout.split()
+    return (int(width), int(height), int(x), int(y)) if float(mean) > 0 and int(x) >= 0 else None
+
+
+def has_panel(picture):
+    command = ["magick", str(picture), "-colorspace", "gray", "-format", "%[fx:maxima]", "info:"]
+    return float(subprocess.run(command, capture_output=True, check=True, text=True).stdout) > 0.8
+
+
+def pointer_on(machine, head, name, **moves):
+    time.sleep(3.6)
+    before = [machine.picture(f"{name}-{number}-before", number) for number in (0, 1)]
+    machine.move(**moves)
+    time.sleep(0.4)
+    after = [machine.picture(f"{name}-{number}-after", number) for number in (0, 1)]
+    changed = [difference(*pair) for pair in zip(before, after, (480, 0))]
+    small = [place is not None and place[0] < 80 and place[1] < 80 for place in changed]
+    assert small == [number == head for number in (0, 1)], f"{name}: the pointer is not on monitor {head + 1}: {changed}"
+    return changed[head]
+
+
+def two_monitors(machine):
+    machine.plug(1, 1280, 800)
+    machine.wait("two monitors", "cat /sys/class/drm/card*-Virtual-*/status", lambda output: output.split().count("connected") == 2)
+
+
+def one_monitor(machine):
+    machine.plug(1, 0, 0)
+    machine.wait("one monitor", "cat /sys/class/drm/card*-Virtual-*/status", lambda output: output.split().count("connected") == 1)
+
+
+def monitors(machine):
+    machine.run("cat > dark.png", text=solid(320, 180, (30, 60, 90)))
+    machine.run("zestlogin look --background dark.png")
+    configure(machine, 'monitor = "Virtual-1"\n')
+    two_monitors(machine)
+    begin(machine)
+    main, side = machine.picture("1-main"), machine.picture("1-side", 1)
+    assert has_panel(main) and not has_panel(side), "the password field is not on the monitor of the configuration"
+    assert close(colour(side, 640, 400), (30, 60, 90)), f"the second monitor does not have the background: {colour(side, 640, 400)}"
+    step(machine, "the password field is on the wanted monitor and the other one has the background")
+
+    pointer_on(machine, 1, "2-right", x=3000)
+    step(machine, "without an arrangement, Virtual-2 is on the right")
+    machine.type("ora")
+    machine.press("f4")
+    time.sleep(0.8)
+    assert has_panel(machine.picture("3-arrange")) and has_panel(machine.picture("3-arrange-side", 1)), "the arrangement is not shown on all monitors"
+    machine.press("right")
+    time.sleep(0.4)
+    machine.picture("4-moved")
+    machine.press("ret")
+    saved = lambda wanted: machine.wait("the saved arrangement", "sudo cat /var/lib/zestlogin/state/monitors", lambda output: output == wanted, 5)
+    saved("Virtual-2 Virtual-1")
+    time.sleep(0.5)
+    assert not has_panel(machine.picture("5-saved", 1)), "the arrangement stays on the screen"
+    machine.move(x=5000)
+    pointer_on(machine, 1, "6-left", x=-5000)
+    step(machine, "F4, an arrow key and Enter move Virtual-2 to the left")
+
+    machine.run("sudo systemctl restart zestlogin")
+    greeter(machine)
+    pointer_on(machine, 1, "7-kept", x=-5000)
+    machine.press("f4")
+    machine.press("up")
+    machine.press("ret")
+    saved("Virtual-1\nVirtual-2")
+    machine.move(x=-5000, y=-5000)
+    machine.move(x=400)
+    pointer_on(machine, 1, "8-below", y=5000)
+    step(machine, "the arrangement is kept, and a monitor can be above another one")
+
+    one_monitor(machine)
+    two_monitors(machine)
+    time.sleep(2)
+    side = machine.picture("9-again", 1)
+    assert close(colour(side, 640, 400), (30, 60, 90)), "a monitor that is connected later stays empty"
+    configure(machine, 'monitor = "Virtual-2"\n')
+    machine.run("sudo systemctl restart zestlogin")
+    greeter(machine)
+    where = lambda name: [has_panel(machine.picture(f"{name}-{number}", number)) for number in (0, 1)]
+    assert where("10-other") == [False, True], "the password field is not on the other monitor"
+    machine.type("ora")
+    one_monitor(machine)
+    time.sleep(2)
+    assert where("11-moved")[0], "the password field is lost with its monitor"
+    machine.type("n")
+    two_monitors(machine)
+    time.sleep(2)
+    assert where("12-returned") == [False, True], "the password field does not return to its monitor"
+    machine.type("ge")
+    machine.press("ret")
+    machine.wait("the session", SEATED, lambda output: "tester user" in output and "zestlogin" not in output)
+    step(machine, "monitors can come and go while the password is typed")
+
+
+FILM = "color={}:size=720x400:rate=10:duration=1.5[a];color={}:size=720x400:rate=10:duration=1.5[b];[a][b]hstack"
+
+
+def backgrounds(machine):
+    red, green, blue, yellow = (254, 0, 0), (0, 128, 0), (0, 0, 254), (255, 255, 0)
+    machine.run(
+        f"ffmpeg -nostdin -loglevel error -f lavfi -i '{FILM.format('red', 'blue')}' -f lavfi -i '{FILM.format('green', 'yellow')}'"
+        " -filter_complex '[0][1]concat' -pix_fmt yuv420p wide.mp4"
+    )
+    machine.run("zestlogin look --background wide.mp4 --fit spread")
+    configure(machine, 'monitor = "Virtual-1"\n')
+    two_monitors(machine)
+    begin(machine)
+    programs = machine.run("ps -u zestlogin -o args=")
+    assert "ffmpeg" in programs, programs
+    seen = set()
+    for number in range(12):
+        left, right = colour(machine.picture("1-left"), 1000, 850), colour(machine.picture("1-right", 1), 1100, 700)
+        for name, one, other in (("first", red, blue), ("second", green, yellow)):
+            if close(left, one) and close(right, other):
+                seen.add(name)
+        if len(seen) == 2:
+            break
+        time.sleep(0.45)
+    assert len(seen) == 2, f"the video is not spread or does not move: {seen} {left} {right}"
+    step(machine, "a video plays in a loop, spread over both monitors")
+
+    machine.run("cat > left.png", text=solid(320, 180, (200, 20, 20)))
+    machine.run("ffmpeg -nostdin -loglevel error -f lavfi -i 'color=blue:size=320x200:rate=10:duration=1' right.gif")
+    machine.run("zestlogin look --monitor Virtual-1 left.png --monitor Virtual-2 right.gif && ls /var/lib/zestlogin/users/tester")
+    machine.run("sudo systemctl restart zestlogin")
+    greeter(machine)
+    left, right = colour(machine.picture("2-left"), 1000, 850), colour(machine.picture("2-right", 1), 640, 400)
+    assert close(left, (200, 20, 20)) and close(right, blue), f"the monitors do not have their own backgrounds: {left} {right}"
+    step(machine, "each monitor shows its own background")
+
+    machine.run("zestlogin look --monitor Virtual-1 left.png --monitor Virtual-2 left.png --ripples --falling snow --amount 4")
+    machine.run("sudo systemctl restart zestlogin")
+    greeter(machine)
+    for output in (0, 1):
+        one = machine.picture(f"3-snow-{output}", output).read_bytes()
+        time.sleep(0.5)
+        other = machine.picture(f"4-snow-{output}", output).read_bytes()
+        assert one != other, f"no snow falls on monitor {output}"
+    step(machine, "snow falls on both monitors")
+
+    machine.type("orange")
+    machine.press("ret")
+    machine.wait("the session", SEATED, lambda output: "tester user" in output and "zestlogin" not in output)
+    assert machine.run("pgrep -x ffmpeg || pgrep -x bwrap || true") == "", "the decoder is left after the login"
+    step(machine, "the decoder ends with the login screen")
+
+
+def settings(machine):
+    configure(machine, '[monitors.Virtual-1]\nmode = "1280x1024"\nscale = 1.5\nrotation = 90\n[keyboard]\nlayout = "de"\n')
+    machine.run("echo 'tester:zebra' | sudo chpasswd")
+    begin(machine)
+    picture = machine.picture("1-rotated")
+    size = subprocess.run(["magick", "identify", "-format", "%w %h", str(picture)], capture_output=True, check=True, text=True).stdout
+    assert size == "1280 1024", f"the mode is not used: {size}"
+    log = machine.run(MESSAGES)
+    assert "does not have the mode" not in log, log
+    machine.press("ctrl", "alt", "f2")
+    machine.wait("the other console", "cat /sys/class/tty/tty0/active", lambda output: output == "tty2", 5)
+    machine.press("ctrl", "alt", "f1")
+    machine.wait("the first console", "cat /sys/class/tty/tty0/active", lambda output: output == "tty1", 5)
+    time.sleep(1.5)
+    assert has_panel(machine.picture("2-returned")), "the login screen does not return from another console"
+    step(machine, "Ctrl+Alt+F2 shows another console and the login screen returns")
+    machine.press("caps_lock")
+    time.sleep(1.5)
+    machine.picture("3-caps-lock")
+    lights = machine.run("cat /sys/class/leds/*capslock/brightness")
+    assert "1" in lights, "the light of caps lock is not switched on"
+    machine.press("caps_lock")
+    machine.type("yebra")
+    machine.press("ret")
+    machine.wait("the session", SEATED, lambda output: "tester user" in output and "zestlogin" not in output)
+    step(machine, "mode, scale, rotation and keyboard layout are used")
+
+
+CALL = "busctl --user --timeout=60 call org.zest.Login /org/zest/Settings1 org.zest.Settings1"
+
+
+def apply(machine, changes, password=None):
+    machine.run(f"{CALL} Describe > /dev/null")
+    process = machine.run("busctl --user status org.zest.Login | sed -n 's/^PID=//p'")
+    command = f"{CALL} Apply s {shlex.quote(json.dumps(changes))}"
+    if password:
+        agent = f"(sleep 2; echo {password}; sleep 4) | script -qfec 'timeout 8 pkttyagent --process {process}' /dev/null > /tmp/agent 2>&1"
+        command = f"{agent} & sleep 1; {command}; code=$?; wait; exit $code"
+    return machine.run(f"({command}) 2>&1 && echo done || echo failed").splitlines()
+
+
+def bus(machine):
+    machine.run("sudo usermod -aG wheel tester && busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig")
+    two_monitors(machine)
+    configure(machine, "# kept\nfont = \"Fira Sans\"\n")
+    file = "cat /etc/zestlogin/config.toml"
+    before = machine.run(file)
+    description = json.loads(json.loads(machine.run(f"{CALL} --json=short Describe"))["data"][0])
+    fields = {field["id"]: field for page in description["pages"] for group in page["groups"] for field in group["fields"]}
+    assert description.get("problem") is None, description["problem"]
+    assert {"own.background", "arrangement", "monitors.Virtual-1.mode", "keyboard", "clock"} <= fields.keys(), fields.keys()
+    step(machine, "the settings are described on the session bus")
+
+    changes = {"keyboard": "de", "monitors.Virtual-1.scale": "1.5"}
+    *reason, end = apply(machine, changes)
+    assert end == "failed" and machine.run(file) == before, reason
+    print("without a password prompt:", *reason, flush=True)
+    *reason, end = apply(machine, changes, "zebra")
+    assert end == "failed" and machine.run(file) == before, reason
+    print("with a wrong password:", *reason, flush=True)
+    step(machine, "nothing changes for everyone without the password of an administrator")
+
+    result = apply(machine, {**changes, "arrangement": [["Virtual-2", "Virtual-1"]]}, "orange")
+    assert result[-1] == "done", f"{result}\n{machine.run('cat /tmp/agent')}"
+    after = machine.run(file)
+    assert after.startswith("# kept\n") and 'layout = "de"' in after and "scale = 1.5" in after, after
+    assert machine.run("stat -c '%U %a' /etc/zestlogin/config.toml") == "root 644"
+    assert machine.run("cat /var/lib/zestlogin/state/monitors") == "Virtual-2 Virtual-1"
+    assert machine.run("stat -c '%U %a' /var/lib/zestlogin/state/monitors") == "zestlogin 644"
+    step(machine, "an administrator changes the settings for everyone")
+
+    refused = lambda text: machine.run(f"echo {shlex.quote(text)} | sudo zestlogin configure 2>&1 && echo open || echo refused").splitlines()[-1]
+    for text in ('{"session-folders": ["/tmp"]}', '{"arrangement": [["../a"]]}', '{"keyboard": {"layout": "us\\nfont = 1"}}', "[]"):
+        assert refused(text) == "refused", text
+    assert machine.run(file) == after
+    assert machine.run("sudo -u olga pkexec zestlogin configure < /dev/null 2>&1 && echo open || echo refused").splitlines()[-1] == "refused"
+    assert machine.run("zestlogin configure < /dev/null 2>&1 && echo open || echo refused").splitlines()[-1] == "refused"
+    step(machine, "other settings and other users are refused by the part that runs as root")
+
+    machine.run("cat > /tmp/blue.png", text=solid(320, 200, (20, 40, 200)))
+    assert apply(machine, {"own.background": "/tmp/blue.png"}) == ["done"]
+    machine.run("echo 'tester:zebra' | sudo chpasswd")
+    begin(machine)
+    found = colour(machine.picture("1-own-background"), 1500, 850)
+    assert found[2] > found[0] + 40, f"the background of the user is not shown: {found}"
+    machine.type("yebra")
+    machine.press("ret")
+    machine.wait("the session", SEATED, lambda output: "tester user" in output and "zestlogin" not in output)
+    step(machine, "the login screen shows the background and uses the keyboard layout")
+
+    machine.wait("Hyprland of the user", "pgrep -u tester -x Hyprland")
+    machine.wait("the display to be known", "systemctl --user show-environment | grep ^WAYLAND_DISPLAY= || true")
+    result = machine.run(f"{CALL} Run s preview 2>&1 || true")
+    print("a preview without a display:", result, flush=True)
+    assert "Call failed" in result and "DISPLAY" in result, result
+    machine.run("pkill -u tester -f '^/usr/lib/zestlogin/settings'")
+    machine.run(f"{CALL} Run s preview")
+    demo = "^/usr/bin/zestlogin demo$"
+    assert machine.run(f"pgrep -u tester -f '{demo}' || true"), "the preview does not run"
+    machine.run(f"pkill -u tester -f '{demo}'")
+    step(machine, "the preview opens in the session")
+
+    machine.wait("the settings service to end", "busctl --user status org.zest.Login > /dev/null 2>&1 && pgrep -f lib/zestlogin/settings || echo ended", lambda output: output == "ended", 40)
+    machine.run(f"{CALL} Describe > /dev/null")
+    step(machine, "the settings service ends without use and is started again")
+
+
+def console(machine):
+    package = os.environ.get("ZESTTERM_PACKAGE")
+    if package:
+        machine.run("cat > /tmp/zestterm.pkg.tar.zst", text=Path(package).read_bytes())
+        machine.run("sudo pacman -U --noconfirm --noprogressbar /tmp/zestterm.pkg.tar.zst")
+    else:
+        machine.run("printf '#!/bin/bash\\nread -r line\\n' | sudo install -Dm755 /dev/stdin /usr/bin/zestterm-tty")
+    begin(machine)
+    machine.press("f2")
+    time.sleep(0.8)
+    machine.picture("1-chosen")
+    machine.type("orange")
+    machine.press("ret")
+    machine.wait("the session", SEATED, lambda output: "tester user" in output and "zestlogin" not in output)
+    program = "pgrep -u tester -o -f '^([^ ]*/)?(bash )?([^ ]*/)?zestterm-tty$'"
+    machine.wait("zestterm-tty", program)
+    machine.run("sudo -u tester setsid -f sh -c 'exec cat /dev/tty1 > /tmp/overheard' < /dev/null > /dev/null 2>&1")
+    machine.run("pgrep -u tester -x cat")
+    time.sleep(3)
+    picture = machine.picture("2-session")
+    environment = machine.run(f"tr '\\0' '\\n' < /proc/$({program})/environ").split("\n")
+    assert "XDG_SESSION_TYPE=tty" in environment, environment
+    assert not [line for line in environment if line.startswith(("XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "ZESTLOGIN", "WAYLAND_DISPLAY"))], environment
+    assert machine.run(f"readlink /proc/$({program})/fd/0") == "/dev/tty1"
+    step(machine, "the console session starts on the text console")
+    if package:
+        machine.type("tty")
+        machine.press("shift", "dot")
+        machine.type("where")
+        machine.press("ret")
+        machine.wait("a typed command", "cat where", lambda output: output.startswith("/dev/pts/"), 5)
+        machine.picture("3-typed")
+        step(machine, "zestterm-tty takes the keyboard")
+        machine.type("exit")
+    machine.press("ret")
+    greeter(machine)
+    machine.picture("4-returned")
+    assert machine.run("pgrep -u tester -x cat || true") == "", "a program of the last user still reads the console"
+    assert 'tester = "zestterm-tty"' in machine.run("sudo cat /var/lib/zestlogin/state/last.toml")
+    step(machine, "the login screen returns and has remembered the session")
+
+
+def of(user, command):
+    folder = f"/run/user/$(id -u {user})"
+    return f"sudo -u {user} env XDG_RUNTIME_DIR={folder} DBUS_SESSION_BUS_ADDRESS=unix:path={folder}/bus {command}"
+
+
+def olga(machine, *passwords):
+    if "Olga" not in machine.run("sudo cat /var/lib/zestlogin/state/last.toml || true").title():
+        machine.press("f3")
+        time.sleep(0.8)
+    for password in passwords:
+        machine.type(password)
+        machine.press("ret")
+        time.sleep(0.8)
+    machine.wait("the session of the other user", SEATED, lambda output: "olga user" in output)
+    machine.wait("Hyprland of the other user", "pgrep -u olga -x Hyprland")
+
+
+def leave(machine):
+    end_session(machine, "olga")
+    machine.wait("the services of the user to end", "pgrep -u olga || echo none", lambda output: output == "none", 30)
+
+
+STORE = "sh -c 'printf hidden-word | timeout 10 secret-tool store --label=Mail site mail'"
+LOOKUP = "timeout 10 secret-tool lookup site mail"
+
+
+def secrets(machine):
+    install_zestsecrets(machine)
+    begin(machine)
+    olga(machine, "lemon")
+    unlocked = lambda: machine.wait("unlocked secrets", of("olga", "zestsecrets status"), lambda output: "secrets: unlocked" in output and "use: zestsecrets" in output, 10)
+    unlocked()
+    machine.run(of("olga", STORE))
+    assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+    script = "import secretstorage as s; c = s.get_default_collection(s.dbus_init()); print([i.get_secret() for i in c.search_items({\"site\": \"mail\"})])"
+    assert machine.run(of("olga", f"python3 -c '{script}'")) == "[b'hidden-word']"
+    assert "hidden-word" not in machine.run("sudo cat /home/olga/.local/share/zestsecrets/secrets")
+    step(machine, "logging in creates and unlocks zestsecrets, and programs use it")
+
+    leave(machine)
+    olga(machine, "lemon")
+    unlocked()
+    assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+    step(machine, "the next login unlocks it again")
+
+    left = "sudo -u olga setsid -f sleep 300 < /dev/null > /dev/null 2>&1"
+    scope = "/sys/fs/cgroup$(cut -d: -f3 /proc/$(pgrep -u olga -x Hyprland | head -1)/cgroup)"
+    machine.run(f"{left}; pgrep -u olga -x sleep | sudo tee {scope}/cgroup.procs")
+    end_session(machine, "olga")
+    assert machine.run("pgrep -u olga -x sleep")
+    assert "secrets: locked" in machine.run(of("olga", "zestsecrets status"))
+    machine.run("sudo pkill -u olga -x sleep")
+    step(machine, "logging out locks it, also when a program of the session is left")
+
+    leave(machine)
+    machine.run("sudo chage -d 0 olga")
+    olga(machine, "lemon", "lemon", "quincetree", "quincetree")
+    unlocked()
+    assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+    leave(machine)
+    olga(machine, "quincetree")
+    unlocked()
+    step(machine, "a password that has expired is changed at the login, also for zestsecrets")
+
+    machine.run("echo '-password  optional  pam_zestsecrets.so' | sudo tee -a /etc/pam.d/passwd")
+    machine.run("sudo -u olga passwd", text=b"quincetree\nmelonorchard\nmelonorchard\n")
+    machine.run(of("olga", "zestsecrets lock"))
+    leave(machine)
+    olga(machine, "melonorchard")
+    unlocked()
+    assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+    step(machine, "passwd changes the password of zestsecrets too")
+
+
+def gnome(machine):
+    begin(machine)
+    for _ in range(2):
+        olga(machine, "lemon")
+        machine.wait("gnome-keyring-daemon", "pgrep -u olga -f gnome-keyring-daemon")
+        machine.run(of("olga", STORE))
+        assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+        leave(machine)
+    step(machine, "logging in unlocks the GNOME keyring")
+
+
+def kwallet(machine):
+    machine.run("sudo pacman -R --noconfirm gnome-keyring")
+    machine.run("printf '[Wallet]\nEnabled=true\nFirst Use=false\n' | sudo -u olga sh -c 'mkdir -p ~/.config; cat > ~/.config/kwalletrc'")
+    begin(machine)
+    olga(machine, "lemon")
+    leave(machine)
+    step(machine, "a session that does not set KWallet up ends with the logout")
+    for word in ("lemon", "lemon"):
+        olga(machine, word)
+        time.sleep(1.5)
+        process = "/proc/$(pgrep -u olga -x Hyprland | head -1)"
+        login = machine.run(f"sudo cat {process}/environ | tr '\\0' '\\n' | grep ^PAM_KWALLET5_LOGIN=")
+        display = machine.run("sudo ls /run/user/$(id -u olga) | grep -m1 '^wayland-[0-9]*$'")
+        machine.run(of("olga", f"env {login} WAYLAND_DISPLAY={display} QT_QPA_PLATFORM=wayland HOME=/home/olga /usr/lib/pam_kwallet_init"))
+        ask = of("olga", "sh -c 'printf hidden-word | timeout 10 kwallet-query -w mail kdewallet && timeout 10 kwallet-query -r mail kdewallet'")
+        assert "hidden-word" in machine.run(ask)
+        leave(machine)
+    step(machine, "logging in unlocks KWallet")
+
+
+SEARCH = """
+import os, re, sys
+words = [word[::-1].encode() for word in sys.argv[1:]]
+for number in filter(str.isdigit, os.listdir("/proc")):
+    if int(number) == os.getpid():
+        continue
+    try:
+        name = open(f"/proc/{number}/cmdline", "rb").read().replace(b"\\0", b" ").decode(errors="replace").strip()
+        maps = open(f"/proc/{number}/maps").read().splitlines()
+        memory = open(f"/proc/{number}/mem", "rb", 0)
+    except OSError:
+        continue
+    for line in maps:
+        area, rights = line.split()[:2]
+        start, end = (int(part, 16) for part in area.split("-"))
+        if not rights.startswith("rw") or end - start > 1 << 28:
+            continue
+        try:
+            memory.seek(start)
+            data = memory.read(end - start)
+        except (OSError, ValueError, OverflowError):
+            continue
+        for index, word in enumerate(words):
+            if word in data:
+                print(index, number, name[:60], line.split()[-1])
+"""
+
+
+def security(machine):
+    password, secret = "quincetreeorchard", "hidden-word-of-olga"
+    install_zestsecrets(machine)
+    machine.run("sudo chpasswd", text=f"olga:{password}\n".encode())
+    machine.run("cat > /tmp/search.py", text=SEARCH.encode())
+    begin(machine)
+    refused = lambda command: machine.run(f"{command} > /dev/null 2>&1 && echo open || echo refused")
+    outsider = "sudo -u nobody"
+    connect = "python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])'"
+    assert machine.run(f"sudo {connect} /run/zestlogin/socket && echo open") == "open"
+    assert refused(f"{outsider} {connect} /run/zestlogin/socket") == "refused"
+    screen = f"$({GREET})"
+    assert refused(f"sudo -u zestlogin cat /proc/{screen}/environ") == "refused"
+    step(machine, "other users cannot reach the login service, and the memory of the login screen is closed")
+
+    olga(machine, password)
+    machine.wait("unlocked secrets", of("olga", "zestsecrets status"), lambda output: "secrets: unlocked" in output, 10)
+    machine.run(of("olga", "timeout 10 secret-tool store --label=Mail site mail"), text=secret.encode())
+    machine.run("cat > /tmp/words", text=f"{password}\n{secret}\n".encode())
+    service = machine.run("pgrep -u olga -f '^/usr/bin/zestsecrets serve'")
+    for file in ("environ", "maps", "mem"):
+        assert refused(f"sudo -u olga head -c 1 /proc/{service}/{file}") == "refused", file
+    group = machine.run(f"cut -d: -f3 /proc/{service}/cgroup")
+    assert machine.run(f"cat /sys/fs/cgroup{group}/memory.swap.max") == "0"
+    for path in ("/home/olga/.local/share/zestsecrets/secrets", "/run/user/$(id -u olga)/zestsecrets/socket"):
+        assert refused(f"{outsider} stat {path}") == "refused", path
+    assert machine.run("sudo stat -c %a /home/olga/.local/share/zestsecrets /home/olga/.local/share/zestsecrets/secrets").split() == ["700", "600"]
+    worker = machine.run("pgrep -f '^zestlogin worker login'")
+    assert machine.run(f"grep VmLck /proc/{worker}/status").split()[1] != "0"
+    step(machine, "other users and other programs cannot read the memory or the files of the keyring")
+
+    found = machine.run(f"sudo python3 /tmp/search.py {password[::-1]} {secret[::-1]}").splitlines()
+    print("\n".join(["memory: 0 is the password, 1 is the secret", *found]), flush=True)
+    holders = {int(line.split()[1]) for line in found if line.startswith("0 ")}
+    assert int(service) not in holders, "the keyring service has the login password"
+    assert int(worker) not in holders, "the login service still has the login password"
+    assert machine.run("sudo grep -rlaF -f /tmp/words /home/olga /var/lib/zestlogin /run/user /run/zestlogin 2> /dev/null || true") == "", "a file has the password"
+    assert machine.run("sudo journalctl -b --no-pager | grep -cF -f /tmp/words || true") == "0", "the journal has the password"
+    machine.run(of("olga", "zestsecrets lock"))
+    found = machine.run(f"sudo python3 /tmp/search.py {password[::-1]} {secret[::-1]}").splitlines()
+    assert not [line for line in found if line.split()[1] == service], f"the locked service has secrets:\n{found}"
+    step(machine, "the password is not in the login service, the keyring service, a file or the journal, and locking forgets the secrets")
+
+    leave(machine)
+    for _ in range(3):
+        machine.type("apple")
+        machine.press("ret")
+        time.sleep(3.5)
+    machine.type(password)
+    machine.press("ret")
+    time.sleep(3.5)
+    machine.picture("1-locked-out")
+    assert "olga user" not in machine.run(SEATED), "three wrong passwords do not lock the account"
+    machine.run("sudo faillock --user olga --reset")
+    machine.type(password)
+    machine.press("ret")
+    time.sleep(6)
+    olga(machine, password)
+    step(machine, "three wrong passwords lock the account for a time")
+
+
+def perform(number, part, base):
+    name = part.__name__
+    with Machine(overlay(base, f"{name}.qcow2"), name, number) as machine:
+        try:
+            machine.boot()
+            install(machine)
+            part(machine)
+        except Exception as error:
+            machine.picture("failed")
+            log = machine.run(MESSAGES, check=False)
+            step(machine, f"FAILED: {type(error).__name__}: {error}\n{log}")
+            return name
+    step(machine, "passed")
+    return None
+
+
+base = prepare()
+parts = [part for part in (login, others, lock, restart, monitors, backgrounds, settings, bus, console, secrets, gnome, kwallet, security) if part.__name__ in sys.argv[1:] or not sys.argv[1:]]
+with ThreadPoolExecutor() as pool:
+    failures = [failure for failure in pool.map(perform, range(len(parts)), parts, [base] * len(parts)) if failure]
+if failures:
+    sys.exit("Failed: " + ", ".join(failures))
+print("All parts passed")

@@ -1,0 +1,6 @@
+auth       include     zestlogin
+-auth      optional    pam_kwallet5.so
+account    include     zestlogin
+password   include     zestlogin
+session    include     zestlogin
+-session   optional    pam_kwallet5.so         auto_start

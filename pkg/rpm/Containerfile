@@ -1,0 +1,7 @@
+ARG BASE=fedora:latest
+FROM ${BASE}
+
+COPY zestlogin.spec /tmp/
+RUN dnf -y install git-core rpm-build 'dnf-command(builddep)' \
+    && dnf -y builddep /tmp/zestlogin.spec \
+    && dnf clean all

@@ -1,0 +1,71 @@
+Source: zestlogin
+Section: x11
+Priority: optional
+Maintainer: lemonxah <1177450+lemonxah@users.noreply.github.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-sequence-installsysusers,
+ rustc (>= 1.97) | rustc-1.97,
+ cargo (>= 1.97) | cargo-1.97,
+ build-essential,
+ pkgconf | pkg-config,
+ libgbm-dev,
+ libinput-dev,
+ libpam0g-dev,
+ libseat-dev,
+ libudev-dev,
+ libwayland-dev,
+ libxkbcommon-dev,
+Standards-Version: 4.7.0
+Homepage: https://github.com/lemonxah/zestlogin
+Rules-Requires-Root: no
+
+Package: zestlogin
+Architecture: amd64
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ fontconfig,
+ libegl1,
+ libgl1-mesa-dri,
+ libgles2,
+ libpam-modules,
+ libpam-runtime,
+ libpam-systemd,
+ libwayland-client0,
+ libwayland-egl1,
+ pkexec | policykit-1,
+ polkitd | policykit-1,
+ systemd,
+ xkb-data,
+Recommends:
+ accountsservice,
+ bubblewrap,
+ ffmpeg,
+ libvulkan1,
+ mesa-vulkan-drivers,
+Suggests:
+ libpam-gnome-keyring,
+ libpam-kwallet5,
+ zestsecrets,
+ zestshell,
+ zestterm,
+Description: Login service with a graphical login screen
+ The service checks the password with PAM and starts Wayland sessions. The same
+ screen locks a running session with "zestlogin lock". Installing the package
+ does not change the login manager.
+
+Package: zestsecrets
+Architecture: amd64
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ dbus-user-session,
+ pinentry-gnome3 | pinentry-qt | pinentry-gtk2 | pinentry-curses | pinentry,
+ systemd,
+Suggests:
+ zestlogin,
+Description: Keyring that is unlocked by logging in
+ Programs use it through org.freedesktop.secrets, the interface of libsecret.
+ A PAM module unlocks it with the login password when the login service uses it,
+ as zestlogin does. Each user enables it with systemctl --user.

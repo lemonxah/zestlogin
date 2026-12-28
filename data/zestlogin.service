@@ -1,0 +1,19 @@
+[Unit]
+Description=zestlogin login service
+Documentation=https://github.com/lemonxah/zestlogin
+Conflicts=getty@tty1.service kmsconvt@tty1.service
+After=getty@tty1.service kmsconvt@tty1.service systemd-user-sessions.service systemd-logind.service plymouth-quit-wait.service
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/zestlogin serve
+Restart=always
+RestartSec=1
+RuntimeDirectory=zestlogin
+KillMode=mixed
+KeyringMode=shared
+TimeoutStopSec=30
+
+[Install]
+Alias=display-manager.service

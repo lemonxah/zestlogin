@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=zestterm-tty
+Exec=zestterm-tty
+TryExec=zestterm-tty

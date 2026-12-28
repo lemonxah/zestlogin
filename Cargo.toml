@@ -1,0 +1,56 @@
+[package]
+name = "zestlogin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+description = "Login service with a graphical login screen"
+repository = "https://github.com/lemonxah/zestlogin"
+
+[lints]
+workspace = true
+
+[workspace]
+members = ["compositor", "settings", "zestsecrets", "zestsecrets/pam"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+iced = { version = "0.14.0", features = ["advanced", "fira-sans", "image-without-codecs", "svg", "tokio"] }
+iced_runtime = "0.14.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+nix = { version = "0.32.0", features = ["fs", "process", "signal", "user"] }
+pam-client2 = { version = "0.5.6", default-features = false }
+rustix = { version = "1.1.7", features = ["fs", "mm", "process", "stdio", "termios"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "system", "xkbcommon"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
+toml = "1.2.3"
+toml_edit = "0.25.22"
+zeroize = { version = "1.9.2", features = ["serde"] }
+zeroizing-alloc = "0.1.1"
+zestwall-engine = { path = "../zestshell/crates/wallpaper-engine" }
+
+[dev-dependencies]
+iced_test = "0.14.0"
+tempfile = "3.27.0"

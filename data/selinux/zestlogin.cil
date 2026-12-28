@@ -1,0 +1,5 @@
+(filecon "/usr/bin/zestlogin" file (system_u object_r xdm_exec_t ((s0) (s0))))
+(filecon "/usr/lib/zestlogin(/.*)?" any (system_u object_r bin_t ((s0) (s0))))
+(filecon "/run/zestlogin(/.*)?" any (system_u object_r xdm_var_run_t ((s0) (s0))))
+(filecon "/var/lib/zestlogin(/.*)?" any (system_u object_r xdm_var_lib_t ((s0) (s0))))
+(allow xdm_t self (capability (sys_admin)))

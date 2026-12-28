@@ -1,0 +1,12 @@
+background-fit = "auto"
+clock = "%H:%M"
+date = "%A, %-d %B"
+hidden-users = []
+session-folders = ["/usr/local/share/wayland-sessions", "/usr/share/wayland-sessions"]
+console-session-folders = ["/etc/zestlogin/console-sessions", "/usr/share/zestlogin/console-sessions"]
+
+[effects]
+ripples = false
+falling = "none"
+amount = 1.0
+wind = 1.0
