@@ -201,7 +201,7 @@ def lock(machine):
     assert machine.run(hint) == "no"
 
     def start():
-        machine.run(environment + "nohup setsid zestlogin lock > lock.log 2>&1 < /dev/null &")
+        machine.run(environment + "hyprctl -i 0 dispatch 'hl.dsp.exec_cmd(\"exec zestlogin lock > $HOME/lock.log 2>&1\")'")
         machine.wait("the lock", environment + "hyprctl -i 0 locked", lambda output: output.startswith("true"), 15)
         time.sleep(2)
         assert machine.run(hint) == "yes", "logind does not know that the screen is locked"
