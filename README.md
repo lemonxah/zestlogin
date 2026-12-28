@@ -106,13 +106,15 @@ hl.bind("SUPER + L", hl.dsp.exec_cmd("zestlogin lock"))
 
 It works in compositors with `ext-session-lock-v1`, `wp-viewporter` and `xdg-output`, and is tested with Hyprland. If the compositor refuses the lock, for example because the screen is already locked, it ends with an error and changes nothing.
 
+While the screen is locked, `LockedHint` of the session is set in systemd-logind. `loginctl show-session` shows it, and other programs can read it.
+
 Differences from the login screen:
 
 - Only your user is shown, and the name of the session cannot be changed
 - F4 and its button are left out. The compositor of the session arranges the monitors
 - Enter without a password does nothing. On the login screen it counts as a wrong password
 
-[zestshell](https://github.com/lemonxah/zestshell) can dim, lock and turn off the screens when nothing is used, and locks before the computer sleeps. Its page Idle is in the same section of the settings app. Without zestshell, use hypridle with this `~/.config/hypr/hypridle.conf`:
+[zestshell](https://github.com/lemonxah/zestshell) can dim, lock and turn off the screens when nothing is used, and locks before the computer sleeps and after `loginctl lock-session`. Its page Idle is in the same section of the settings app. Without zestshell, use hypridle with this `~/.config/hypr/hypridle.conf`:
 
 ```
 general {

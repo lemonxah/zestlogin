@@ -197,15 +197,19 @@ def lock(machine):
     time.sleep(2)
     is_locked = lambda: machine.run(environment + "hyprctl -i 0 locked").startswith("true")
     running = "pgrep -u tester -f '^zestlogin lock$'"
+    hint = "loginctl show-user tester -p Display --value | xargs loginctl show-session -p LockedHint --value"
+    assert machine.run(hint) == "no"
 
     def start():
         machine.run(environment + "nohup setsid zestlogin lock > lock.log 2>&1 < /dev/null &")
         machine.wait("the lock", environment + "hyprctl -i 0 locked", lambda output: output.startswith("true"), 15)
         time.sleep(2)
+        assert machine.run(hint) == "yes", "logind does not know that the screen is locked"
 
     def opened():
         machine.wait("the session to open", environment + "hyprctl -i 0 locked", lambda output: output.startswith("false"), 10)
         machine.wait("the lock to end", f"{running}; pgrep -u tester -f '[w]orker unlock'; echo done", lambda output: output == "done", 5)
+        assert machine.run(hint) == "no", "logind does not know that the screen is unlocked"
 
     machine.run("sudo mv /usr/lib/pam.d/zestlogin-lock /tmp")
     refused = machine.run(environment + "zestlogin lock", check=False)
@@ -262,6 +266,7 @@ def lock(machine):
     machine.press("ret")
     time.sleep(2)
     assert is_locked(), "the session is open after the lock was killed"
+    assert machine.run(hint) == "yes", "logind takes a killed lock for an open session"
     assert failures() == 0, "a killed lock counts as a wrong password"
     step(machine, "the session stays locked when the lock is killed")
 

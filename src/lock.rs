@@ -50,7 +50,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Sender, channel as gate};
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,7 @@ struct Lock {
     moved_outputs: bool,
     is_accepted: bool,
     ended: Option<Result<(), String>>,
+    report: Option<Child>,
 }
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -137,6 +138,24 @@ fn check() -> std::io::Result<UnixStream> {
         .spawn()?;
     std::thread::spawn(move || child.wait());
     Ok(ours)
+}
+
+fn report(is_locked: bool) -> Option<Child> {
+    Command::new("busctl")
+        .args(["--system", "--timeout=2", "call"])
+        .args([
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1/session/auto",
+            "org.freedesktop.login1.Session",
+            "SetLockedHint",
+            "b",
+        ])
+        .arg(is_locked.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .inspect_err(|error| eprintln!("busctl: {error}"))
+        .ok()
 }
 
 fn owner(config: &Config) -> Result<Owner, String> {
@@ -245,6 +264,7 @@ pub fn with(config: Config, connect: Connect) -> Result<(), String> {
         moved_outputs: true,
         is_accepted: false,
         ended: None,
+        report: None,
     };
     lock.start(first);
     lock.follow();
@@ -271,6 +291,12 @@ pub fn with(config: Config, connect: Connect) -> Result<(), String> {
     }
     lock.screens.clear();
     connection.roundtrip().map_err(text)?;
+    if let Some(mut locked) = lock.report.take() {
+        let _ = locked.wait();
+        if let Some(mut unlocked) = report(false) {
+            let _ = unlocked.wait();
+        }
+    }
     lock.ended.unwrap_or(Ok(()))
 }
 
@@ -593,6 +619,7 @@ impl Lock {
 impl SessionLockHandler for Lock {
     fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
         self.closed = None;
+        self.report = report(true);
     }
 
     fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, session: SessionLock) {
