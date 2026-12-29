@@ -36,10 +36,10 @@ use smithay::wayland::drm_syncobj::{DrmSyncobjState, supports_syncobj_eventfd};
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zestlogin::arrangement::Arrangement;
 use zestlogin::config::Picture;
-use zestlogin::screens::{Monitor, Rows};
+use zestlogin::screens::{Monitor, Rows, Told};
 
 type Api = GbmGlesBackend<GlesRenderer, DrmDeviceFd>;
 type Renderer<'a> = MultiRenderer<'a, 'a, Api, Api>;
@@ -55,6 +55,7 @@ const EMPTY: [f32; 4] = [0.063, 0.071, 0.086, 1.0];
 const FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Abgr8888];
 const PATIENCE: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(200);
+const BUILT_IN: [&str; 3] = ["eDP", "LVDS", "DSI"];
 const LEFT_BY_SESSIONS: [&str; 5] = [
     "HDR_OUTPUT_METADATA",
     "Colorspace",
@@ -79,6 +80,7 @@ pub struct Screen {
     connector: connector::Handle,
     global: GlobalId,
     waiting: bool,
+    dark: bool,
     frame: Duration,
     problem: Option<String>,
 }
@@ -100,6 +102,8 @@ impl Screen {
 pub struct Graphics {
     pub session: LibSeatSession,
     pub active: bool,
+    pub active_since: Instant,
+    cards: Vec<(u64, PathBuf)>,
     pub primary: Option<DrmNode>,
     pub screens: HashMap<Spot, Screen>,
     order: Vec<Spot>,
@@ -113,6 +117,8 @@ impl Graphics {
             .map_err(|error| format!("the seat is not given to the login screen: {error}"))?;
         let graphics = Self {
             active: session.is_active(),
+            active_since: Instant::now(),
+            cards: Vec::new(),
             session,
             primary: None,
             screens: HashMap::new(),
@@ -142,6 +148,35 @@ impl Graphics {
             .iter()
             .find(|(_, screen)| screen.name == name)
             .map(|(spot, _)| *spot)
+    }
+
+    pub fn panel(&self) -> Option<Spot> {
+        self.screens
+            .iter()
+            .find(|(_, screen)| BUILT_IN.iter().any(|kind| screen.name.starts_with(kind)))
+            .map(|(spot, _)| *spot)
+    }
+
+    pub fn light(&mut self) {
+        for screen in self.screens.values_mut() {
+            if std::mem::take(&mut screen.dark) {
+                screen.drawing.reset_buffers();
+            }
+            screen.changed = true;
+        }
+    }
+
+    fn darken(&mut self) {
+        for screen in self.screens.values_mut() {
+            if screen.waiting || screen.dark {
+                continue;
+            }
+            screen.dark = true;
+            let cleared = screen.drawing.with_compositor(|drawing| drawing.clear());
+            if let Err(error) = cleared {
+                eprintln!("zestlogin: {} stays on: {error}", screen.name);
+            }
+        }
     }
 
     pub fn renderer(&mut self) -> Option<Renderer<'_>> {
@@ -362,6 +397,9 @@ impl State {
         self.handle
             .insert_source(Timer::from_duration(PATIENCE), |_, (), state| {
                 if state.graphics.primary.is_none() {
+                    if !state.graphics.active {
+                        return TimeoutAction::ToDuration(PATIENCE);
+                    }
                     state.fail("there is no graphics card that can be used".into());
                 }
                 TimeoutAction::Drop
@@ -371,6 +409,10 @@ impl State {
     }
 
     fn add_card(&mut self, id: u64, path: &Path) {
+        if !self.graphics.active {
+            self.graphics.cards.push((id, path.to_owned()));
+            return;
+        }
         if let Err(error) = self.try_card(id, path) {
             eprintln!("zestlogin: {} is not used: {error}", path.display());
         }
@@ -433,6 +475,7 @@ impl State {
     }
 
     fn remove_card(&mut self, id: u64) {
+        self.graphics.cards.retain(|(known, _)| *known != id);
         let Ok(node) = DrmNode::from_dev_id(id) else {
             return;
         };
@@ -572,6 +615,7 @@ impl State {
                         drawing,
                         connector: connector.handle(),
                         waiting: false,
+                        dark: false,
                         frame: Duration::from_nanos(1_000_000_000_000 / refresh),
                         problem: None,
                     };
@@ -586,6 +630,7 @@ impl State {
 
     pub fn pause(&mut self) {
         self.graphics.active = false;
+        self.tell(&Told::Shown(false));
         for device in self.graphics.devices.values_mut() {
             device.manager.pause();
         }
@@ -593,6 +638,7 @@ impl State {
 
     pub fn resume(&mut self) {
         self.graphics.active = true;
+        self.graphics.active_since = Instant::now();
         for device in self.graphics.devices.values_mut() {
             if let Err(error) = device.manager.activate(true) {
                 eprintln!("zestlogin: a graphics card does not return: {error}");
@@ -604,8 +650,14 @@ impl State {
                 reset(device.manager.device(), *crtc);
             }
             screen.waiting = false;
+            screen.dark = false;
             screen.changed = true;
         }
+        for (id, path) in std::mem::take(&mut self.graphics.cards) {
+            self.add_card(id, &path);
+        }
+        self.somebody_is_there();
+        self.tell(&Told::Shown(true));
         let nodes: Vec<_> = self.graphics.devices.keys().copied().collect();
         for node in nodes {
             self.look_for_monitors(node);
@@ -624,6 +676,10 @@ impl State {
 
     pub fn draw_changed(&mut self) {
         if !self.graphics.active {
+            return;
+        }
+        if self.rest.asleep {
+            self.graphics.darken();
             return;
         }
         let spots: Vec<_> = self

@@ -15,15 +15,20 @@ aes = { version = "0.9.4", features = ["zeroize"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 cbc = { version = "0.2.1", features = ["alloc"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 futures-util = { version = "0.3.31", default-features = false }
 getrandom = "0.4.4"
 hkdf = "0.13.0"
+md-5 = "0.11.0"
 num-bigint = "0.5.1"
-rustix = { version = "1.1.7", features = ["process", "stdio", "termios", "thread"] }
+rustix = { version = "1.1.7", features = ["fs", "net", "process", "stdio", "termios", "thread"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
-tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+toml = "1.2.3"
+toml_edit = "0.25.22"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 zbus = { version = "6.9.0", default-features = false, features = ["proxy", "service", "tokio"] }
 zeroize = { version = "1.9.2", features = ["serde"] }
 zeroizing-alloc = "0.1.1"

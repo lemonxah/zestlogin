@@ -14,8 +14,9 @@ SOURCE = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("CARGO_TARGET_DIR", SOURCE / "target")) / "vm"
 IMAGE = "Arch-Linux-x86_64-cloudimg.qcow2"
 MIRROR = "https://geo.mirror.pkgbuild.com/images/latest"
+TOUCH_RANGE = 0x7FFF
 PORT = int(os.environ.get("ZESTLOGIN_TEST_PORT", "2297"))
-PACKAGES = "hyprland mesa polkit ttf-fira-sans jq libinput seatd vulkan-icd-loader vulkan-swrast libxkbcommon-x11 fontconfig libsecret python-secretstorage gnome-keyring kwallet kwallet-pam pinentry ffmpeg bubblewrap".split()
+PACKAGES = "hyprland mesa polkit ttf-fira-sans jq libinput seatd vulkan-icd-loader vulkan-swrast libxkbcommon-x11 fontconfig libsecret python-secretstorage gnome-keyring kwallet kwallet-pam pinentry ffmpeg bubblewrap xorg-server xorg-xsetroot openbox espeak-ng alsa-utils".split()
 
 
 def fetch_image():
@@ -35,7 +36,7 @@ def fetch_image():
 
 
 class Machine:
-    def __init__(self, disk, name="machine", number=0):
+    def __init__(self, disk, name="machine", number=0, more=()):
         self.key = WORK / "key"
         self.name = name
         self.port = PORT + number
@@ -61,6 +62,7 @@ class Machine:
                 "-netdev", f"user,id=net,hostfwd=tcp:127.0.0.1:{self.port}-:22",
                 "-device", "virtio-net-pci,netdev=net",
                 "-qmp", f"unix:{control},server=on,wait=off",
+                *more,
             ],
             stdout=self.log,
             stderr=self.log,
@@ -99,6 +101,22 @@ class Machine:
         for letter in text:
             self.press(letter)
 
+    def press_on(self, device, *keys):
+        for key in keys:
+            for down in (True, False):
+                event = {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
+                self.ask("input-send-event", device=device, head=0, events=[event])
+                time.sleep(0.03)
+
+    def touch(self, x, y):
+        point = lambda kind, axis="x", value=0, number=1: {"type": "mtt", "data": {"type": kind, "slot": 0, "tracking-id": number, "axis": axis, "value": value}}
+        finger = lambda down: {"type": "btn", "data": {"down": down, "button": "touch"}}
+        places = [point("data", axis, round(place * TOUCH_RANGE)) for axis, place in (("x", x), ("y", y))]
+        self.ask("input-send-event", events=[point("begin"), finger(True), *places])
+        time.sleep(0.08)
+        self.ask("input-send-event", events=[point("end", number=-1), finger(False)])
+        time.sleep(0.12)
+
     def move(self, x=0, y=0):
         steps = max(1, (max(abs(x), abs(y)) + 99) // 100)
         for _ in range(steps):
@@ -123,9 +141,9 @@ class Machine:
             link.sendall(struct.pack(">BxHiii", 2, 3, 0, -223, -308))
         link.sendall(struct.pack(">BxHHBxIHHHHI", 251, width, height, 1, 0, 0, 0, width, height, 0))
 
-    def picture(self, name, head=0):
+    def picture(self, name, head=0, device="screen"):
         path = WORK / f"{self.name}-{name}.png"
-        self.ask("screendump", filename=str(path), format="png", device="screen", head=head)
+        self.ask("screendump", filename=str(path), format="png", device=device, head=head)
         return path
 
     def run(self, command, check=True, text=None, seconds=40):

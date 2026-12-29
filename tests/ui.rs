@@ -1,7 +1,7 @@
 use iced::advanced::widget::operation;
 use iced::keyboard::key::Named;
 use iced::mouse::{self, Button};
-use iced::{Event, Point, Rectangle, Size, event, window};
+use iced::{Event, Point, Rectangle, Size, event, touch, window};
 use iced_test::core::renderer::Headless;
 use iced_test::core::{Font, Pixels, clipboard, renderer as drawing};
 use iced_test::runtime::user_interface::{Cache, UserInterface};
@@ -12,9 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
-use zestlogin::app::{App, Effect, Message, Stage};
-use zestlogin::config::Config;
+use zestlogin::app::{Abilities, App, Effect, Message, Stage};
+use zestlogin::battery::Battery;
+use zestlogin::board::Press;
+use zestlogin::config::{Config, Keyboard, ScreenKeyboard};
 use zestlogin::conversation::{self, Order};
+use zestlogin::ended::{Ended, Report};
+use zestlogin::keyboard::{self, Layout};
 use zestlogin::look::{Background, Backgrounds, Look};
 use zestlogin::memory::Memory;
 use zestlogin::palette::Palette;
@@ -24,6 +28,7 @@ use zestlogin::screens::Monitor;
 use zestlogin::sessions::{Kind, Session};
 use zestlogin::stand_in::{StandIn, Step};
 use zestlogin::users::User;
+use zestlogin::words::{LANGUAGES, Words};
 use zestlogin::{shell, view};
 
 const PASSWORD: Step = Step::Secret("Password: ", "orange");
@@ -33,7 +38,11 @@ struct Screen {
     app: App,
     stand_in: StandIn,
     orders: Sender<Order>,
-    news: Receiver<(u64, News)>,
+    fingers: Sender<Order>,
+    news: Receiver<Message>,
+    said: Vec<String>,
+    layouts: Vec<usize>,
+    switched: usize,
     powers: Vec<Power>,
     remembered: Option<Memory>,
     arranged: Option<String>,
@@ -83,13 +92,17 @@ impl Screen {
 
     fn with(stand_in: StandIn, users: Vec<User>, sessions: Vec<Session>, memory: Memory) -> Self {
         let (sender, news) = channel();
-        let connected = stand_in.clone();
-        let orders = conversation::spawn(
-            Box::new(move || connected.connect()),
-            Arc::new(move |turn, news| {
-                let _ = sender.send((turn, news));
-            }),
-        );
+        let talk = |hear: fn(u64, News) -> Message| {
+            let (sender, connected) = (sender.clone(), stand_in.clone());
+            conversation::spawn(
+                Arc::new(move || connected.connect()),
+                Arc::new(move |turn, news| {
+                    let _ = sender.send(hear(turn, news));
+                }),
+            )
+        };
+        let orders = talk(Message::News);
+        let fingers = talk(Message::Finger);
         let now = "2026-12-25T17:04:00+02:00"
             .parse::<chrono::DateTime<chrono::FixedOffset>>()
             .unwrap()
@@ -110,7 +123,11 @@ impl Screen {
             app,
             stand_in,
             orders,
+            fingers,
             news,
+            said: Vec::new(),
+            layouts: Vec::new(),
+            switched: 0,
             powers: Vec::new(),
             remembered: None,
             arranged: None,
@@ -139,6 +156,10 @@ impl Screen {
         for effect in self.app.take_effects() {
             match effect {
                 Effect::Order(order) => self.orders.send(order).unwrap(),
+                Effect::Finger(order) => self.fingers.send(order).unwrap(),
+                Effect::Say(text) => self.said.push(text),
+                Effect::Layout(at) => self.layouts.push(at),
+                Effect::Switch => self.switched += 1,
                 Effect::Focus => self.interface(|interface, renderer| {
                     interface.operate(
                         renderer,
@@ -158,11 +179,11 @@ impl Screen {
         let end = Instant::now() + PATIENCE;
         while !wanted(&self.app) {
             let left = end.saturating_duration_since(Instant::now());
-            let (turn, news) = self
+            let message = self
                 .news
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("still {:?}, {:?}", self.app.stage, self.app.note));
-            self.send(Message::News(turn, news));
+            self.send(message);
         }
     }
 
@@ -170,8 +191,8 @@ impl Screen {
         let end = Instant::now() + PATIENCE;
         while !self.quit {
             let left = end.saturating_duration_since(Instant::now());
-            let (turn, news) = self.news.recv_timeout(left).expect("the session to start");
-            self.send(Message::News(turn, news));
+            let message = self.news.recv_timeout(left).expect("the session to start");
+            self.send(message);
         }
     }
 
@@ -472,7 +493,7 @@ fn a_service_that_is_gone_is_told_and_asked_again() {
     let mut screen = Screen::ready([PASSWORD]);
     let (away, stand_in) = (gone.clone(), screen.stand_in.clone());
     screen.orders = conversation::spawn(
-        Box::new(move || {
+        Arc::new(move || {
             if away.load(Ordering::SeqCst) {
                 Err(std::io::Error::from(std::io::ErrorKind::NotFound))
             } else {
@@ -480,7 +501,7 @@ fn a_service_that_is_gone_is_told_and_asked_again() {
             }
         }),
         Arc::new(move |turn, news| {
-            let _ = sender.send((turn, news));
+            let _ = sender.send(Message::News(turn, news));
         }),
     );
     screen.news = news;
@@ -514,6 +535,7 @@ fn the_last_user_and_session_are_chosen() {
     let mut screen = Screen::with(StandIn::with([PASSWORD]), both(), sessions(), memory);
     assert!(screen.shows("Alex") && screen.shows("Sway"));
     screen.until(|app| matches!(app.stage, Stage::Asked { .. }));
+    screen.press(Named::F3);
     screen.press(Named::F3);
     assert!(screen.shows("Sam Example") && screen.shows("Hyprland"));
 }
@@ -648,7 +670,10 @@ fn the_lock_screen_looks_like_the_login_screen() {
         screen.write("apple");
         screen.press(Named::Enter);
         screen.until(|app| app.note.is_some());
-        (asked, screen.places())
+        [asked, screen.places()].map(|mut places| {
+            places.retain(|(name, area)| name != "S" || area.height > 30.0);
+            places
+        })
     };
     assert_eq!(shown(true), shown(false));
 }
@@ -694,13 +719,19 @@ fn shutting_down_needs_a_second_press() {
 
 #[test]
 fn without_sessions_or_users_the_text_console_is_named() {
-    for (users, sessions) in [(sam(), Vec::new()), (Vec::new(), sessions())] {
-        let mut screen = Screen::with(
-            StandIn::with([PASSWORD]),
-            users,
-            sessions,
-            Memory::default(),
-        );
+    for (users, sessions, other_users) in
+        [(sam(), Vec::new(), true), (Vec::new(), sessions(), false)]
+    {
+        let config = Config {
+            other_users,
+            ..Config::default()
+        };
+        let now = chrono::Local::now();
+        let app = App::new(config, users, sessions, Memory::default(), now);
+        let mut screen = Screen::ready([PASSWORD]);
+        let main = screen.app.main;
+        screen.app = app;
+        screen.app.main = main;
         let texts = screen.texts();
         assert!(
             texts.iter().any(|(text, _)| text.contains("Ctrl+Alt+F2")),
@@ -868,4 +899,394 @@ fn unplugging_a_monitor_while_arranging_keeps_the_rest() {
     rows[0].pop();
     screen.send(Message::Monitors(rows));
     assert!(screen.app.arranging.is_none());
+}
+
+fn layouts() -> Vec<Layout> {
+    let wanted = Keyboard {
+        layout: "us,de".into(),
+        ..Keyboard::default()
+    };
+    keyboard::layouts(&wanted)
+}
+
+fn full(steps: impl Into<Vec<Step>>) -> Screen {
+    let mut screen = Screen::ready(steps);
+    screen.app.can = Abilities {
+        changes_layout: true,
+        speaks: true,
+        ..Abilities::default()
+    };
+    screen.app.layouts = layouts();
+    screen.app.battery = Some(Battery {
+        level: 80,
+        charges: false,
+    });
+    screen
+}
+
+#[test]
+fn another_user_logs_in_with_a_typed_name() {
+    let mut screen = Screen::ready([PASSWORD]);
+    screen.press(Named::F3);
+    assert_eq!(screen.app.stage, Stage::Naming);
+    assert!(screen.shows("Other user"));
+    screen.write("olga");
+    assert!(!screen.app.can_reveal());
+    screen.press(Named::Enter);
+    screen.until(|app| matches!(app.stage, Stage::Asked { .. }));
+    assert!(screen.shows("olga"));
+    screen.write("orange");
+    screen.press(Named::Enter);
+    screen.until_quit();
+    assert_eq!(screen.started().unwrap().user, "olga");
+    assert_eq!(screen.remembered.unwrap().user.as_deref(), Some("olga"));
+}
+
+#[test]
+fn a_typed_name_can_be_corrected_and_left() {
+    let mut screen = Screen::ready([PASSWORD]);
+    screen.press(Named::F3);
+    screen.press(Named::Enter);
+    screen.write("../olga");
+    screen.press(Named::Enter);
+    assert_eq!(screen.app.stage, Stage::Naming);
+    screen.press(Named::Escape);
+    assert!(screen.app.answer.is_empty());
+    screen.write("olag");
+    screen.press(Named::Enter);
+    screen.until(|app| matches!(app.stage, Stage::Asked { .. }));
+    screen.press(Named::Escape);
+    assert_eq!(screen.app.stage, Stage::Naming);
+    screen.press(Named::F3);
+    assert!(screen.shows("Sam Example"));
+}
+
+#[test]
+fn a_name_that_was_typed_the_last_time_is_filled_in_unless_it_is_hidden() {
+    let named = |hidden: Vec<String>| {
+        let memory = Memory {
+            user: Some("olga".into()),
+            ..Memory::default()
+        };
+        let config = Config {
+            hidden_users: hidden,
+            ..Config::default()
+        };
+        let now = chrono::Local::now();
+        App::new(config, sam(), sessions(), memory, now)
+    };
+    let app = named(Vec::new());
+    assert_eq!((app.stage, app.answer.as_str()), (Stage::Naming, "olga"));
+    assert_eq!(named(vec!["olga".into()]).chosen().unwrap().name, "sam");
+}
+
+#[test]
+fn names_are_not_typed_when_this_is_switched_off() {
+    let mut screen = Screen::ready([PASSWORD]);
+    screen.app.config.other_users = false;
+    screen.press(Named::F3);
+    assert!(screen.shows("Sam Example"));
+}
+
+#[test]
+fn a_finger_and_a_password_are_awaited_at_the_same_time() {
+    let mut stand_in = StandIn::with([PASSWORD]);
+    stand_in.delay = Duration::from_millis(300);
+    stand_in.touches = Some(vec![Step::Info("Swipe"), Step::Wait]);
+    let mut screen = Screen::with(stand_in, sam(), sessions(), Memory::default());
+    let before = screen.places();
+    screen.until(|app| app.finger && matches!(app.stage, Stage::Asked { .. }));
+    assert!(screen.shows("Or use the fingerprint reader"));
+    screen.assert_unmoved(&before[..2], "the hint");
+    screen.write("half");
+    screen.until_quit();
+    assert!(screen.app.answer.is_empty());
+    assert_eq!(screen.started().unwrap().user, "sam");
+}
+
+#[test]
+fn a_password_works_while_a_finger_is_awaited() {
+    let mut stand_in = StandIn::with([PASSWORD]);
+    stand_in.touches = Some(vec![Step::Info("Swipe"), Step::Refuse]);
+    let mut screen = Screen::with(stand_in, sam(), sessions(), Memory::default());
+    screen.until(|app| app.finger && matches!(app.stage, Stage::Asked { .. }));
+    screen.write("orange");
+    screen.press(Named::Enter);
+    screen.until_quit();
+    assert!(screen.started().is_some());
+}
+
+fn fingers_asked_for(refusal: Step) -> usize {
+    let mut stand_in = StandIn::with([PASSWORD]);
+    stand_in.touches = Some(vec![Step::Info("Swipe"), refusal]);
+    let mut screen = Screen::with(stand_in, both(), sessions(), Memory::default());
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(30));
+        while let Ok(message) = screen.news.try_recv() {
+            screen.send(message);
+        }
+        screen.send(Message::Tick(screen.app.now));
+    }
+    screen.press(Named::F3);
+    std::thread::sleep(Duration::from_millis(30));
+    screen.stand_in.touched.lock().unwrap().len()
+}
+
+#[test]
+fn wrong_fingers_are_refused_three_times_and_a_reader_that_waits_goes_on() {
+    assert_eq!(fingers_asked_for(Step::Fail("wrong")), 3);
+    assert!(fingers_asked_for(Step::Refuse) > 4);
+}
+
+#[test]
+fn a_hidden_screen_does_not_take_a_finger() {
+    let mut stand_in = StandIn::with([PASSWORD]);
+    stand_in.delay = Duration::from_millis(100);
+    stand_in.touches = Some(vec![Step::Info("Swipe"), Step::Wait]);
+    let mut screen = Screen::with(stand_in, sam(), sessions(), Memory::default());
+    screen.until(|app| app.finger);
+    screen.send(Message::Shown(false));
+    std::thread::sleep(Duration::from_millis(250));
+    while let Ok(message) = screen.news.try_recv() {
+        screen.send(message);
+    }
+    screen.send(Message::Tick(screen.app.now));
+    assert!(screen.started().is_none());
+    assert_eq!(screen.stand_in.touched.lock().unwrap().len(), 1);
+    screen.send(Message::Shown(true));
+    screen.until_quit();
+    assert_eq!(screen.started().unwrap().user, "sam");
+}
+
+#[test]
+fn no_finger_is_awaited_without_a_reader_or_for_a_typed_name() {
+    let mut screen = Screen::ready([PASSWORD]);
+    std::thread::sleep(Duration::from_millis(100));
+    while let Ok(message) = screen.news.try_recv() {
+        screen.send(message);
+    }
+    assert!(!screen.app.finger && screen.app.note.is_none());
+    let mut stand_in = StandIn::with([PASSWORD]);
+    stand_in.touches = Some(Vec::new());
+    let mut screen = Screen::with(stand_in, Vec::new(), sessions(), Memory::default());
+    screen.write("olga");
+    screen.press(Named::Enter);
+    screen.until(|app| matches!(app.stage, Stage::Asked { .. }));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(screen.started().is_none());
+}
+
+#[test]
+fn the_password_is_shown_only_while_it_is_wanted() {
+    let mut screen = Screen::ready([PASSWORD]);
+    let before = screen.places();
+    screen.write("apple");
+    screen.press(Named::F7);
+    assert!(screen.app.revealed);
+    screen.assert_unmoved(&before[..2], "the shown password");
+    screen.press(Named::Enter);
+    assert!(!screen.app.revealed);
+    screen.until(|app| app.note.is_some() && matches!(app.stage, Stage::Asked { .. }));
+    screen.press(Named::F7);
+    screen.press(Named::F3);
+    assert!(!screen.app.revealed);
+}
+
+#[test]
+fn a_failed_session_is_told_in_its_place() {
+    let mut screen = Screen::ready([PASSWORD]);
+    let before = screen.places();
+    let ended = Ended {
+        report: Report {
+            session: "Hyprland".into(),
+            is_desktop: true,
+            signal: Some(11),
+            ..Report::default()
+        },
+        seconds: 1,
+    };
+    screen.app.tell_the_end(&ended);
+    let texts = screen.texts();
+    let note = texts
+        .iter()
+        .find(|(text, _)| text.starts_with("Hyprland ended after 1 s"))
+        .unwrap();
+    assert!(note.0.contains("journalctl -t zestlogin-session"));
+    screen.assert_unmoved(&before, "the reason");
+    screen.dress();
+    screen.save("failed");
+    screen.write("o");
+    assert!(screen.app.note.is_none());
+}
+
+#[test]
+fn the_layout_is_shown_and_changed() {
+    let mut screen = full([PASSWORD]);
+    assert!(screen.shows("US") || !keyboard::has_names());
+    screen.press(Named::F5);
+    assert_eq!(screen.layouts, [1]);
+    let before = screen.places();
+    screen.send(Message::Layout(1));
+    assert_eq!(screen.app.keys().unwrap().rows[1][5][0], Some('z'));
+    let moved = |(name, _): &(String, Rectangle)| name != "US";
+    let before: Vec<_> = before.into_iter().filter(moved).collect();
+    screen.assert_unmoved(&before, "the other layout");
+    screen.app.can.changes_layout = false;
+    screen.press(Named::F5);
+    assert_eq!(screen.layouts, [1]);
+}
+
+#[test]
+fn the_keyboard_on_the_screen_types() {
+    for (width, height) in [(1920.0, 1080.0), (1024.0, 600.0), (1080.0, 1920.0)] {
+        let mut screen = full([PASSWORD]);
+        screen.size = Size::new(width, height);
+        screen.send(Message::Resized(screen.main, screen.size));
+        let before = screen.places();
+        let field = before.iter().find(|(name, _)| name == "the field");
+        let field = field.unwrap().1;
+        screen.press(Named::F6);
+        screen.assert_unmoved(&before, "the keyboard");
+        let keys = zestlogin::layout::board(screen.size);
+        assert!(!keys.intersects(&field), "{width}: the field is covered");
+        for letter in ["o", "r", "a", "n", "g", "e"] {
+            screen.click(letter);
+        }
+        assert_eq!(screen.app.answer, "orange");
+        screen.send(Message::Board(Press::Shift));
+        screen.click("Q");
+        screen.send(Message::Board(Press::Erase));
+        screen.dress();
+        screen.save(&format!("board-{width}"));
+        screen.send(Message::Board(Press::Enter));
+        screen.until_quit();
+        assert!(screen.started().is_some());
+    }
+}
+
+#[test]
+fn a_touch_opens_the_keyboard_once_and_only_if_it_is_wanted() {
+    let touch = |place| {
+        [
+            touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: place,
+            },
+            touch::Event::FingerLifted {
+                id: touch::Finger(1),
+                position: place,
+            },
+        ]
+        .map(Event::Touch)
+    };
+    let mut screen = full([PASSWORD]);
+    let place = Point::new(1400.0, 100.0);
+    screen.events(&touch(place), Some(place));
+    assert!(screen.app.board.is_some());
+    screen.press(Named::F6);
+    screen.events(&touch(place), Some(place));
+    assert!(screen.app.board.is_none());
+    let mut screen = full([PASSWORD]);
+    screen.app.config.screen_keyboard = ScreenKeyboard::Never;
+    screen.events(&touch(place), Some(place));
+    screen.press(Named::F6);
+    assert!(screen.app.board.is_none());
+}
+
+#[test]
+fn hidden_power_buttons_do_nothing() {
+    let mut screen = Screen::ready([PASSWORD]);
+    screen.app.config.lock_power_buttons = vec![Power::Suspend];
+    screen.app.locks = true;
+    screen.press(Named::F12);
+    screen.press(Named::F12);
+    screen.press(Named::F11);
+    screen.press(Named::F11);
+    assert!(screen.powers.is_empty() && screen.app.confirming.is_none());
+    screen.press(Named::F10);
+    assert_eq!(screen.powers, [Power::Suspend]);
+    screen.app.locks = false;
+    screen.press(Named::F12);
+    screen.press(Named::F12);
+    assert_eq!(screen.powers, [Power::Suspend, Power::ShutDown]);
+}
+
+#[test]
+fn the_lock_screen_asks_for_another_user_and_a_guest_goes_back() {
+    let mut screen = Screen::ready([PASSWORD]);
+    screen.app.locks = true;
+    screen.app.can.switches = true;
+    screen.press(Named::F3);
+    assert_eq!(screen.switched, 1);
+    assert!(screen.shows("Sam Example"));
+
+    let mut screen = Screen::ready([PASSWORD]);
+    screen.press(Named::Escape);
+    assert!(!screen.quit);
+    screen.app.can.leaves = true;
+    screen.write("half");
+    screen.press(Named::Escape);
+    assert!(!screen.quit && screen.app.answer.is_empty());
+    screen.press(Named::Escape);
+    assert!(screen.quit && screen.started().is_none());
+}
+
+#[test]
+fn the_screen_is_read_aloud_without_the_password() {
+    let mut screen = full([PASSWORD]);
+    screen.press(Named::F1);
+    assert!(screen.said[0].contains("Sam Example") && screen.said[0].contains("Password"));
+    screen.write("apple");
+    screen.press(Named::F7);
+    screen.press(Named::Enter);
+    screen.until(|app| app.note.is_some());
+    screen.press(Named::F2);
+    assert!(screen.said.contains(&"Wrong password".to_owned()));
+    assert!(screen.said.contains(&"Session: Sway".to_owned()));
+    let is_secret = |text: &String| text.contains("apple") || text.chars().count() == 1;
+    assert!(!screen.said.iter().any(is_secret), "{:?}", screen.said);
+    screen.press(Named::F1);
+    let count = screen.said.len();
+    screen.press(Named::F2);
+    assert_eq!(screen.said.len(), count);
+}
+
+#[test]
+fn every_language_fits_the_panel() {
+    for (language, _) in LANGUAGES {
+        let words = Words::of(language, language);
+        let now = chrono::Local::now();
+        let app = App::with(
+            words.clone(),
+            Config::default(),
+            both(),
+            sessions(),
+            Memory::default(),
+            now,
+        );
+        let mut screen = full([PASSWORD]);
+        let main = screen.app.main;
+        screen.app = app;
+        screen.app.main = main;
+        screen.app.layouts = layouts();
+        screen.send(Message::Resized(screen.main, Size::new(1600.0, 900.0)));
+        screen.app.caps_lock = true;
+        screen.app.finger = true;
+        screen.dress();
+        let panel = zestlogin::layout::panel(screen.size);
+        for (text, place) in screen.places() {
+            assert!(
+                place.x >= panel.x && place.x + place.width <= panel.x + panel.width,
+                "{language}: {text} is at {place:?}"
+            );
+        }
+        screen.save(&format!("language-{language}"));
+    }
+}
+
+#[test]
+fn a_sleeping_screen_does_not_move() {
+    let mut screen = Screen::ready([PASSWORD]);
+    screen.send(Message::Asleep(true));
+    assert!(!screen.app.is_drifting() && screen.app.reels().is_empty());
 }

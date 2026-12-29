@@ -1,6 +1,8 @@
+use serde::Deserialize;
 use std::process::Command;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Power {
     Suspend,
     Restart,
@@ -9,6 +11,14 @@ pub enum Power {
 
 impl Power {
     pub const ALL: [Self; 3] = [Self::Suspend, Self::Restart, Self::ShutDown];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Suspend => "suspend",
+            Self::Restart => "restart",
+            Self::ShutDown => "shut-down",
+        }
+    }
 
     pub fn title(self) -> &'static str {
         match self {

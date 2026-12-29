@@ -9,15 +9,16 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from machine import SOURCE, Machine, overlay, prepare
+from machine import SOURCE, WORK, Machine, overlay, prepare
 
 SEATED = "loginctl list-sessions -j | jq -r '.[] | select(.seat == \"seat0\") | .user + \" \" + .class'"
 GREET = "pgrep -u zestlogin -f '^/usr/bin/zestlogin greet$'"
 GREETER = f"{GREET} > /dev/null && {SEATED}"
-MESSAGES = "sudo journalctl -b -t zestlogin -t zestsecrets --no-pager | grep -vE 'DEBUG|Hyprland!|YY|UU|UJ' | tail -30"
+MESSAGES = "sudo journalctl -b -t zestlogin -t zestlogin-session -t zestsecrets --no-pager | grep -vE 'DEBUG|WARN smithay|MESA-EGL|Hyprland!|YY|UU|UJ' | tail -40"
 
 
 START = time.monotonic()
+MEMORY_OF_ONE = 3500 * 1024
 
 
 def step(machine, text):
@@ -66,7 +67,6 @@ def install_zestsecrets(machine):
         for file in ("target/release/zestsecrets", "target/release/libpam_zestsecrets.so", "zestsecrets/data", "zestsecrets/README.md", "pkg/stage-zestsecrets.sh"):
             machine.copy(SOURCE / file, f"source/{file}")
         machine.run("sudo source/pkg/stage-zestsecrets.sh /usr")
-    machine.run("sudo systemctl --global enable zestsecrets")
 
 
 def begin(machine):
@@ -456,7 +456,7 @@ def backgrounds(machine):
 
 
 def settings(machine):
-    configure(machine, '[monitors.Virtual-1]\nmode = "1280x1024"\nscale = 1.5\nrotation = 90\n[keyboard]\nlayout = "de"\n')
+    configure(machine, '[monitors.Virtual-1]\nmode = "1280x1024"\nscale = 1.5\nrotation = 90\n[keyboard]\nlayout = "de"\nnum-lock = true\n')
     machine.run("echo 'tester:zebra' | sudo chpasswd")
     begin(machine)
     picture = machine.picture("1-rotated")
@@ -471,6 +471,7 @@ def settings(machine):
     time.sleep(1.5)
     assert has_panel(machine.picture("2-returned")), "the login screen does not return from another console"
     step(machine, "Ctrl+Alt+F2 shows another console and the login screen returns")
+    assert "1" in machine.run("cat /sys/class/leds/*numlock/brightness"), "Num Lock is not switched on"
     machine.press("caps_lock")
     time.sleep(1.5)
     machine.picture("3-caps-lock")
@@ -569,6 +570,7 @@ def console(machine):
         machine.run("sudo pacman -U --noconfirm --noprogressbar /tmp/zestterm.pkg.tar.zst")
     else:
         machine.run("printf '#!/bin/bash\\nread -r line\\n' | sudo install -Dm755 /dev/stdin /usr/bin/zestterm-tty")
+    configure(machine, "x11-session-folders = []\n")
     begin(machine)
     machine.press("f2")
     time.sleep(0.8)
@@ -604,6 +606,341 @@ def console(machine):
     step(machine, "the login screen returns and has remembered the session")
 
 
+SESSION = "export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_CURRENT_DESKTOP=Hyprland DESKTOP_SESSION=hyprland; export WAYLAND_DISPLAY=$(ls $XDG_RUNTIME_DIR | grep -E '^wayland-[0-9]+$' | head -1); "
+SHOWN = "cat /sys/class/tty/tty0/active"
+
+
+def as_user(user, command):
+    return f"sudo -u {user} -H bash -c {shlex.quote(SESSION + command)}"
+
+
+def in_session(machine, user, command):
+    words = json.dumps(command + " >> $HOME/session.log 2>&1")
+    machine.run(as_user(user, f"hyprctl -i 0 dispatch 'hl.dsp.exec_cmd({words})'"))
+
+
+def desktop_of(machine, user):
+    machine.wait(f"Hyprland of {user}", f"pgrep -u {user} -x Hyprland")
+    machine.wait(f"the display of {user}", f"sudo ls /run/user/$(id -u {user}) | grep -E '^wayland-[0-9]+$'")
+    machine.wait(f"Hyprland of {user} to answer", as_user(user, "hyprctl -i 0 locked"), lambda output: output.startswith("false"))
+    time.sleep(1.5)
+
+
+def locked(machine, user, wanted, seconds=15):
+    word = "true" if wanted else "false"
+    machine.wait(f"the lock of {user} to be {word}", as_user(user, "hyprctl -i 0 locked"), lambda output: output.startswith(word), seconds)
+
+
+CONTROL = """
+import json, socket, struct, sys
+link = socket.socket(socket.AF_UNIX)
+link.connect("/run/zestlogin/control")
+link.settimeout(3)
+for call in sys.argv[1:]:
+    data = json.dumps(json.loads(call)).encode()
+    link.sendall(struct.pack("=I", len(data)) + data)
+    size = struct.unpack("=I", link.recv(4))[0]
+    print(link.recv(size).decode())
+"""
+
+
+FLOOD = """
+import json, socket, struct, time
+def message(call):
+    data = json.dumps(call).encode()
+    return struct.pack("=I", len(data)) + data
+links = []
+for _ in range(8):
+    link = socket.socket(socket.AF_UNIX)
+    link.connect("/run/zestlogin/control")
+    link.setblocking(False)
+    links.append(link)
+end = time.monotonic() + 40
+while time.monotonic() < end:
+    for number, link in enumerate(links):
+        try:
+            link.send(message("switch" if number % 2 else "locked") * 20)
+        except BlockingIOError:
+            pass
+        except OSError:
+            links[number] = socket.socket(socket.AF_UNIX)
+            try:
+                links[number].connect("/run/zestlogin/control")
+            except OSError:
+                pass
+            links[number].setblocking(False)
+"""
+
+
+def wrong_passwords(machine, user):
+    return int(machine.run(f"sudo faillock --user {user} | grep -c ' V$' || true"))
+
+
+def endings(machine):
+    machine.run("printf '[Desktop Entry]\nName=Broken\nExec=sh -c \"echo this is the reason >&2; exit 3\"\n' | sudo install -Dm644 /dev/stdin /usr/local/share/wayland-sessions/broken.desktop")
+    machine.run("echo KEYMAP=de-latin1 | sudo tee /etc/vconsole.conf; echo 'tester:zebra' | sudo chpasswd")
+    configure(machine, 'hidden-users = ["olga"]\n')
+    begin(machine)
+    before = machine.run(GREET)
+    machine.type("yebra")
+    machine.press("ret")
+    machine.wait("a new login screen", GREET, lambda output: output not in ("", before))
+    greeter(machine)
+    machine.picture("1-ended")
+    assert "this is the reason" in machine.run("sudo journalctl -b -t zestlogin-session --no-pager"), "the output of the session is not in the journal"
+    log = machine.run(MESSAGES)
+    assert "Broken has ended after 0 s (exit code 3)" in log, log
+    step(machine, "a session that ends at once is told, with its output in the journal and the keyboard layout of the system")
+
+    machine.press("f3")
+    time.sleep(0.6)
+    machine.type("olga")
+    machine.press("ret")
+    time.sleep(0.8)
+    machine.picture("2-typed-user")
+    machine.press("f2")
+    machine.type("lemon")
+    machine.press("ret")
+    machine.wait("the session of the typed user", SEATED, lambda output: "olga user" in output)
+    step(machine, "a user who is not shown can type the name")
+
+
+def switching(machine):
+    begin(machine)
+    machine.type("orange")
+    machine.press("ret")
+    desktop_of(machine, "tester")
+    in_session(machine, "tester", "zestlogin switch")
+    machine.wait("another console", SHOWN, lambda output: output not in ("", "tty1"))
+    greeter(machine)
+    machine.picture("1-second")
+    locked(machine, "tester", True)
+    second = machine.run(SHOWN)
+    step(machine, f"the session is locked and a login screen is on {second}")
+
+    machine.press("esc")
+    machine.wait("the first console", SHOWN, lambda output: output == "tty1", 10)
+    locked(machine, "tester", True)
+    machine.wait("the second login screen to end", f"{GREET} || echo none", lambda output: output == "none", 15)
+    time.sleep(1)
+    assert has_panel(machine.picture("2-back")), "the lock screen does not return"
+    step(machine, "Escape returns to the locked session")
+
+    machine.press("f3")
+    machine.wait("another console", SHOWN, lambda output: output not in ("", "tty1"))
+    greeter(machine)
+    machine.press("f3")
+    time.sleep(0.8)
+    machine.picture("3-other-user")
+    machine.type("lemon")
+    machine.press("ret")
+    machine.wait("the session of the other user", SEATED, lambda output: "olga user" in output and "tester user" in output)
+    desktop_of(machine, "olga")
+    locked(machine, "tester", True)
+    environment = machine.run("sudo cat /proc/$(pgrep -u olga -x Hyprland | head -1)/environ | tr '\\0' '\\n'")
+    assert f"XDG_VTNR={machine.run(SHOWN)[3:]}" in environment.split("\n"), environment
+    step(machine, "two users are logged in at the same time")
+
+    refused = machine.run("zestlogin switch 2>&1; echo ended with $?")
+    assert "ended with 1" in refused, f"a session that is not shown can switch: {refused}"
+    call = shlex.quote(json.dumps({"open": {"user": int(machine.run("id -u"))}}))
+    for user in ("tester", "olga", "nobody"):
+        machine.run(f"sudo -u {user} python3 - {call}", text=CONTROL.encode())
+    time.sleep(1)
+    locked(machine, "tester", True)
+    step(machine, "only the login service can open a lock, and only the session that is shown can switch")
+    machine.run("cat > /tmp/flood.py", text=FLOOD.encode())
+    machine.run("sudo -u nobody setsid -f python3 /tmp/flood.py < /dev/null > /dev/null 2>&1")
+    in_session(machine, "olga", "zestlogin switch")
+    machine.wait("a third login screen", GREET)
+    greeter(machine)
+    locked(machine, "olga", True)
+    machine.press("f3")
+    machine.press("f3")
+    time.sleep(0.8)
+    machine.picture("4-return")
+    machine.type("orange")
+    machine.press("ret")
+    machine.wait("the first console", SHOWN, lambda output: output == "tty1", 15)
+    locked(machine, "tester", False)
+    locked(machine, "olga", True)
+    assert machine.run("pgrep -c -u tester -x Hyprland") == "1", "a second session of the same user is started"
+    time.sleep(1.5)
+    machine.picture("5-returned")
+    assert machine.run("pgrep -u nobody -f flood.py"), "the control socket is not kept busy"
+    assert [wrong_passwords(machine, user) for user in ("tester", "olga")] == [0, 0], "choosing a user counts as a wrong password"
+    step(machine, "logging in again returns to the running session and opens its lock, while another user floods the service")
+
+    other = machine.run("ps -o tty= -p $(pgrep -u olga -x Hyprland | head -1)")
+    machine.run(f"sudo chvt {other[3:]}")
+    machine.run("sudo pkill -u tester -x Hyprland; sudo pkill -u tester -x start-hyprland || true")
+    machine.wait("the session of tester to end", "pgrep -u tester -x Hyprland || echo none", lambda output: output == "none")
+    time.sleep(4)
+    assert machine.run(SHOWN) == other, "a session that ends in the background takes the display"
+    machine.run("sudo chvt 1")
+    machine.wait("the login screen", GREET)
+    time.sleep(2)
+    assert has_panel(machine.picture("6-home")), "the first login screen does not return"
+    assert "olga user" in machine.run(SEATED), "the session of the other user ends too"
+    machine.run("sudo systemctl stop zestlogin")
+    machine.wait("the sessions to end", SEATED + "; pgrep -x Hyprland; echo done", lambda output: output == "done", 25)
+    assert machine.run("systemctl show -P Result zestlogin") == "success"
+    step(machine, "one session can end without the other, and stopping the service ends all")
+
+
+def hiding(machine):
+    begin(machine)
+    machine.type("orange")
+    machine.press("ret")
+    desktop_of(machine, "tester")
+    in_session(machine, "tester", "zestlogin switch")
+    machine.run(f"until [ $({SHOWN}) != tty1 ]; do sleep 0.02; done; sudo chvt 1")
+    time.sleep(35)
+    running = machine.run("pgrep -af '^zestlogin (text|worker (text|graphical))'")
+    assert "text" not in running and "graphical --console 7" in running, f"the hidden login screen has given up: {running}"
+    machine.run("sudo chvt 7")
+    machine.wait("the hidden login screen", "true", lambda _: has_panel(machine.picture("1-shown")), 15)
+    step(machine, "a login screen that starts on a hidden console is there when it is shown")
+
+
+def automatic(machine):
+    configure(machine, '[autologin]\nuser = "olga"\nsession = "hyprland"\n')
+    machine.run("sudo systemctl enable zestlogin && sudo systemctl start zestlogin")
+    machine.wait("the session", SEATED, lambda output: "olga user" in output)
+    desktop_of(machine, "olga")
+    assert machine.run(f"{GREET} || echo none") == "none"
+    step(machine, "the user is logged in without a password")
+    end_session(machine, "olga")
+    machine.run("sudo systemctl restart zestlogin")
+    greeter(machine)
+    step(machine, "after logging out, the login screen is shown")
+    before = machine.run("cat /proc/sys/kernel/random/boot_id")
+    machine.run("sudo systemctl reboot", check=False)
+    machine.boot(before)
+    machine.wait("the session", SEATED, lambda output: "olga user" in output)
+    step(machine, "the user is logged in again after a restart")
+
+
+def fingers(machine):
+    script = "#!/bin/sh\nfor turn in $(seq 600); do [ -e /tmp/finger-$PAM_USER ] && rm -f /tmp/finger-$PAM_USER && exit 0; sleep 0.1; done\nexit 1\n"
+    machine.run("sudo install -m755 /dev/stdin /usr/local/bin/finger", text=script.encode())
+    machine.run("sed 's|pam_fprintd.so|pam_exec.so quiet /usr/local/bin/finger|' /usr/lib/pam.d/zestlogin-fingerprint | sudo tee /etc/pam.d/zestlogin-fingerprint")
+    begin(machine)
+    machine.picture("1-both")
+    machine.type("ora")
+    machine.run("sudo -u tester touch /tmp/finger-tester")
+    machine.wait("the session", SEATED, lambda output: "tester user" in output)
+    desktop_of(machine, "tester")
+    machine.wait("the readers to end", "pgrep -f '^zestlogin worker login' | wc -l", lambda output: output == "1", 5)
+    assert wrong_passwords(machine, "tester") == 0, "a finger counts as a wrong password"
+    step(machine, "a finger logs in while the password is typed")
+    in_session(machine, "tester", "zestlogin lock")
+    locked(machine, "tester", True)
+    time.sleep(1.5)
+    machine.run("touch /tmp/finger-tester")
+    locked(machine, "tester", False)
+    in_session(machine, "tester", "zestlogin lock")
+    locked(machine, "tester", True)
+    time.sleep(1.5)
+    machine.type("orange")
+    machine.press("ret")
+    locked(machine, "tester", False)
+    machine.wait("the readers to end", "pgrep -f '^zestlogin worker unlock' || echo none", lambda output: output == "none", 5)
+    assert wrong_passwords(machine, "tester") == 0, "a finger counts as a wrong password"
+    step(machine, "a finger or the password opens the lock")
+
+    conversations = lambda wanted: machine.wait(f"{wanted} conversations", "pgrep -f '^zestlogin worker unlock' | wc -l", lambda output: output == wanted, 8)
+    in_session(machine, "tester", "zestlogin lock")
+    locked(machine, "tester", True)
+    conversations("2")
+    machine.run("sudo chvt 2")
+    conversations("1")
+    machine.run("touch /tmp/finger-tester")
+    time.sleep(1.5)
+    locked(machine, "tester", True)
+    machine.run("rm -f /tmp/finger-tester && sudo chvt 1")
+    conversations("2")
+    step(machine, "a lock on a hidden console does not take a finger")
+
+
+def x11(machine):
+    machine.run("sudo mkdir -p /home/olga/.config/openbox && echo 'xsetroot -solid \"#c81414\"' | sudo tee /home/olga/.config/openbox/autostart && sudo chown -R olga: /home/olga/.config")
+    machine.run("sudo mkdir -p /var/lib/zestlogin/state && printf 'user = \"olga\"\n[sessions]\nolga = \"x11:openbox\"\n' | sudo tee /var/lib/zestlogin/state/last.toml && sudo chown zestlogin: /var/lib/zestlogin/state/last.toml")
+    begin(machine)
+    machine.picture("1-chosen")
+    machine.type("lemon")
+    machine.press("ret")
+    machine.wait("the window manager", "pgrep -u olga -x openbox")
+    machine.wait("the background", "true", lambda _: close(colour(machine.picture("2-session"), 400, 400), (200, 20, 20)), 10)
+    kind = machine.run("for id in $(loginctl list-sessions -j | jq -r '.[] | select(.user == \"olga\" and .seat == \"seat0\") | .session'); do loginctl show-session $id -p Type --value; done")
+    assert kind == "x11", f"the kind of the session is {kind}"
+    assert machine.run("ps -o user= -C Xorg") == "olga", "the X server does not run as the user"
+    assert machine.run("sudo -u tester env DISPLAY=:0 xsetroot -solid black 2> /dev/null && echo open || echo refused") == "refused", "another user can draw on the display"
+    step(machine, "an X11 session runs, with the server as the user and closed for others")
+    machine.run("sudo pkill -x openbox")
+    greeter(machine)
+    assert machine.run("pgrep -x Xorg || echo none") == "none", "the X server is left"
+    step(machine, "the login screen returns after the X11 session")
+
+
+def seats(machine):
+    begin(machine)
+    card = machine.run("for card in /sys/class/drm/card?; do readlink -f $card; done | sort | tail -1")
+    keyboard = machine.run("readlink -f /sys/bus/usb/devices/*-1 | head -1")
+    machine.run(f"sudo loginctl attach seat1 {card} && sudo loginctl attach seat1 {keyboard} && sudo udevadm control --reload && sudo udevadm trigger")
+    machine.wait("two login screens", f"{GREET} | wc -l", lambda output: output == "2", 20)
+    time.sleep(3)
+    assert has_panel(machine.picture("1-first")) and has_panel(machine.picture("1-second", device="second")), "a seat has no login screen"
+    step(machine, "the second seat has its own login screen")
+    machine.press_on("second", "f3")
+    time.sleep(0.8)
+    machine.press_on("second", *"lemon")
+    machine.picture("2-typed", device="second")
+    machine.press_on("second", "ret")
+    second = "loginctl list-sessions -j | jq -r '.[] | select(.seat == \"seat1\") | .user + \" \" + .class'"
+    machine.wait("the session on the second seat", second, lambda output: "olga user" in output)
+    machine.wait("Hyprland of olga", "pgrep -u olga -x Hyprland")
+    assert "zestlogin greeter" in machine.run(SEATED), "the first seat is affected"
+    machine.type("orange")
+    machine.press("ret")
+    machine.wait("the session on the first seat", SEATED, lambda output: "tester user" in output)
+    step(machine, "each seat has its own session")
+    machine.run("sudo pkill -u olga -x Hyprland; sudo pkill -u olga -x start-hyprland || true")
+    machine.wait("the login screen of the second seat", second, lambda output: "zestlogin greeter" in output)
+    assert "tester user" in machine.run(SEATED)
+    step(machine, "the login screen returns on the second seat")
+
+
+KEYS_OF_ORANGE = [(1136, 682), (869, 682), (669, 735), (1096, 789), (883, 735), (816, 682)]
+
+
+def resting(machine):
+    configure(machine, "screen-off-after = 4\n")
+    begin(machine)
+    power = lambda wanted: machine.wait(f"the monitor to be {wanted}", "cat /sys/class/drm/card*-Virtual-1/dpms", lambda output: output == wanted, 15)
+    power("Off")
+    machine.press("a")
+    power("On")
+    time.sleep(1)
+    machine.picture("1-awake")
+    machine.type("orange")
+    machine.press("ret")
+    machine.wait("the session", SEATED, lambda output: "tester user" in output)
+    step(machine, "the monitor is switched off without use, and the key that wakes it is not typed")
+    configure(machine, "")
+    end_session(machine, "tester")
+    machine.touch(0.02, 0.98)
+    time.sleep(1)
+    machine.picture("2-touched")
+    for x, y in KEYS_OF_ORANGE:
+        machine.touch(x / 1600, y / 900)
+    time.sleep(0.5)
+    machine.picture("3-typed")
+    machine.touch(1323 / 1600, 735 / 900)
+    machine.wait("the session", SEATED, lambda output: "tester user" in output)
+    step(machine, "a touch shows the keyboard on the screen, and its keys log in")
+
+
 def of(user, command):
     folder = f"/run/user/$(id -u {user})"
     return f"sudo -u {user} env XDG_RUNTIME_DIR={folder} DBUS_SESSION_BUS_ADDRESS=unix:path={folder}/bus {command}"
@@ -624,6 +961,77 @@ def olga(machine, *passwords):
 def leave(machine):
     end_session(machine, "olga")
     machine.wait("the services of the user to end", "pgrep -u olga || echo none", lambda output: output == "none", 30)
+
+
+TYPED = """
+import os, pty, select, signal, sys, time
+command, *words = sys.argv[1:]
+child, terminal = pty.fork()
+if child == 0:
+    os.execvp("sh", ["sh", "-c", command])
+seen = b""
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    if not select.select([terminal], [], [], 1)[0]:
+        continue
+    try:
+        data = os.read(terminal, 4096)
+    except OSError:
+        break
+    os.write(1, data)
+    seen += data
+    if seen.endswith(b": ") and words:
+        seen = b""
+        time.sleep(0.3)
+        os.write(terminal, words.pop(0).encode() + b"\\n")
+else:
+    os.kill(child, signal.SIGKILL)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) or bool(words))
+"""
+
+
+def typed(machine, user, command, *words):
+    machine.run("cat > /tmp/typed.py", text=TYPED.encode())
+    return machine.run(of(user, f"HOME=/home/{user} python3 /tmp/typed.py {shlex.join([command, *words])}"))
+
+
+PAM = """
+import ctypes, sys
+from ctypes import CFUNCTYPE, POINTER, Structure, byref, c_char_p, c_int, c_void_p, cast
+pam, libc = ctypes.CDLL("libpam.so.0"), ctypes.CDLL(None)
+libc.calloc.restype = libc.strdup.restype = c_void_p
+class Message(Structure):
+    _fields_ = [("style", c_int), ("text", c_char_p)]
+class Answer(Structure):
+    _fields_ = [("text", c_void_p), ("code", c_int)]
+Talk = CFUNCTYPE(c_int, c_int, POINTER(POINTER(Message)), POINTER(POINTER(Answer)), c_void_p)
+class Conversation(Structure):
+    _fields_ = [("talk", Talk), ("data", c_void_p)]
+service, user, password, *steps = sys.argv[1:]
+def talk(count, messages, answers, _):
+    given = cast(libc.calloc(count, ctypes.sizeof(Answer)), POINTER(Answer))
+    for number in range(count):
+        if messages[number].contents.style in (1, 2):
+            given[number].text = libc.strdup(password.encode())
+    answers[0] = given
+    return 0
+handle, conversation = c_void_p(), Conversation(Talk(talk), None)
+assert pam.pam_start(service.encode(), user.encode(), byref(conversation), byref(handle)) == 0
+for step in steps:
+    name, flags = step.split(":")
+    print(step, getattr(pam, f"pam_{name}")(handle, int(flags, 0)))
+pam.pam_end(handle, 0)
+"""
+
+
+def prepare_pam(machine):
+    machine.run("cat > /tmp/pam.py", text=PAM.encode())
+    machine.run("printf 'auth include system-auth\n-auth optional pam_zestsecrets.so\naccount include system-auth\n' | sudo tee /etc/pam.d/test-lock")
+    machine.run("printf 'session optional pam_zestsecrets.so\n' | sudo tee /etc/pam.d/test-session")
+
+
+def keyring(machine, user="olga"):
+    return machine.run(of(user, "zestsecrets status"))
 
 
 STORE = "sh -c 'printf hidden-word | timeout 10 secret-tool store --label=Mail site mail'"
@@ -677,6 +1085,173 @@ def secrets(machine):
     assert machine.run(of("olga", LOOKUP)) == "hidden-word"
     step(machine, "passwd changes the password of zestsecrets too")
 
+    prepare_pam(machine)
+    unlock_screen = lambda password: machine.run(of("olga", f"python3 /tmp/pam.py test-lock olga {password} authenticate:0 setcred:8"))
+    file = "sudo sha256sum /home/olga/.local/share/zestsecrets/secrets"
+    machine.run(of("olga", "zestsecrets lock"))
+    before = machine.run(file)
+    assert "authenticate:0 0" not in unlock_screen("quincetree")
+    assert "secrets: locked" in keyring(machine)
+    assert "authenticate:0 0" in unlock_screen("melonorchard")
+    assert "secrets: unlocked" in keyring(machine) and machine.run(file) == before
+    machine.run("sudo faillock --user olga --reset")
+    step(machine, "a lock screen that runs as the user unlocks zestsecrets again")
+
+    leave(machine)
+    machine.run("echo olga:plumgarden | sudo chpasswd")
+    olga(machine, "plumgarden")
+    status = machine.wait("the new login password", of("olga", "zestsecrets status"), lambda output: "login password: new" in output, 10)
+    assert "secrets: locked" in status, status
+    typed(machine, "olga", "zestsecrets unlock", "melonorchard")
+    status = keyring(machine)
+    assert "secrets: unlocked" in status and "login password: new" not in status, status
+    leave(machine)
+    olga(machine, "plumgarden")
+    unlocked()
+    assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+    step(machine, "a login password that root has set is taken over after the old one was entered once")
+
+    key = next(line.strip() for line in typed(machine, "olga", "zestsecrets recovery new", "plumgarden").splitlines() if line.count("-") == 8)
+    typed(machine, "olga", "zestsecrets password", "plumgarden", "other", "other")
+    machine.run(of("olga", "zestsecrets lock"))
+    typed(machine, "olga", "zestsecrets recovery use", key, "plumgarden", "plumgarden")
+    assert "secrets: unlocked" in keyring(machine)
+    assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+    step(machine, "the recovery key replaces a lost password")
+
+    machine.run(of("olga", "systemctl --user mask zestsecrets.service zestsecrets.socket"))
+    leave(machine)
+    olga(machine, "plumgarden")
+    time.sleep(1)
+    assert machine.run("pgrep -u olga -f '^/usr/bin/zestsecrets serve' || true") == "", "zestsecrets runs although it is masked"
+    assert "zestsecrets" not in machine.run("ps -u zestlogin -o args="), "the login screen has a keyring"
+    step(machine, "a user can turn zestsecrets off")
+
+
+PINENTRY = """#!/bin/sh
+echo "OK ready"
+while read -r line; do
+    case "$line" in
+        GETPIN) echo "D lemon"; echo OK ;;
+        *) echo OK ;;
+    esac
+done
+"""
+
+
+def passwordless(machine):
+    install_zestsecrets(machine)
+    prepare_pam(machine)
+    begin(machine)
+    olga(machine, "lemon")
+    machine.wait("unlocked secrets", of("olga", "zestsecrets status"), lambda output: "secrets: unlocked" in output, 10)
+    machine.run(of("olga", STORE))
+    file = "/var/lib/zestsecrets/$(id -u olga)"
+    session = lambda step: machine.run(f"sudo python3 /tmp/pam.py test-session olga '' {step}_session:0")
+
+    session("close")
+    assert "secrets: locked" in keyring(machine)
+    session("open")
+    assert "secrets: locked" in keyring(machine), "the secrets are unlocked without a password"
+    refused = machine.run("sudo zestsecrets passwordless-key new; sudo PKEXEC_UID=0 zestsecrets passwordless-key new; zestsecrets passwordless-key new; sudo ls /var/lib/zestsecrets", check=False)
+    assert refused.count("started by pkexec") == 3 and "No such file" in refused, refused
+    typed(machine, "olga", "zestsecrets passwordless on", "lemon", "lemon")
+    assert machine.run(f"sudo stat -c '%U %a' /var/lib/zestsecrets {file}").splitlines() == ["root 700", "root 600"]
+    assert "passwordless: on" in keyring(machine)
+    session("open")
+    assert "secrets: unlocked" in keyring(machine)
+    assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+    step(machine, "a login without a password unlocks the secrets with the key of root")
+
+    machine.run(f"sudo cp {file} /tmp/key && sudo chmod 644 /tmp/key")
+    assert "root" not in machine.run(of("olga", f"cat {file} 2>&1 || true"))
+    opened = machine.run(of("olga", "sh -c 'systemd-creds decrypt --no-ask-password --name=zestsecrets-$(id -u) /tmp/key - > /dev/null 2>&1 && echo open || echo refused'"))
+    assert opened == "refused", "a program of the user can open the key of root"
+    typed(machine, "olga", "zestsecrets password", "lemon", "other", "other")
+    session("close")
+    session("open")
+    assert "secrets: unlocked" in keyring(machine), "a new password makes the key of root useless"
+    step(machine, "programs of the user cannot open that key, and it survives a new password")
+
+    typed(machine, "olga", "zestsecrets passwordless off", "lemon")
+    assert machine.run(f"sudo ls {file} 2>&1 || true").endswith("No such file or directory")
+    session("close")
+    session("open")
+    status = keyring(machine)
+    assert "secrets: locked" in status and "passwordless: off" in status, status
+    typed(machine, "olga", "zestsecrets unlock", "other")
+    typed(machine, "olga", "zestsecrets password", "other", "lemon", "lemon")
+    step(machine, "it can be turned off")
+
+    machine.run("sudo install -m755 /dev/stdin /usr/local/bin/test-pinentry", text=PINENTRY.encode())
+    machine.run(of("olga", "systemctl --user set-environment ZESTSECRETS_PINENTRY=/usr/local/bin/test-pinentry"))
+    machine.run(of("olga", "systemctl --user restart zestsecrets"))
+    agent = of("olga", "python3 /tmp/typed.py \"timeout 15 pkttyagent --process $(pgrep -u olga -f 'systemd --user')\" lemon > /tmp/agent 2>&1")
+    call = of("olga", "busctl --user --timeout=60 call org.zest.Secrets /org/zest/Settings1 org.zest.Settings1 Apply s ")
+    answer = machine.run(f"{agent} & sleep 1; {call} '{{\"passwordless\": true}}'; code=$?; wait; cat /tmp/agent; exit $code")
+    assert "passwordless: on" in keyring(machine), answer
+    machine.run(of("olga", "zestsecrets lock"))
+    session("open")
+    assert "secrets: unlocked" in keyring(machine)
+    step(machine, "the settings page turns it on too")
+
+
+def together(machine):
+    install_zestsecrets(machine)
+    begin(machine)
+    olga(machine, "lemon")
+    is_now = lambda state: machine.wait(f"{state} secrets", of("olga", "zestsecrets status"), lambda output: f"secrets: {state}" in output, 15)
+    is_now("unlocked")
+    machine.run(of("olga", STORE))
+    machine.run("sudo -u olga -H sh -c 'mkdir -p ~/.config/zestsecrets && echo lock-with-screen = true > ~/.config/zestsecrets/config.toml'")
+    machine.run(of("olga", "systemctl --user reload zestsecrets"))
+    desktop_of(machine, "olga")
+    in_session(machine, "olga", "zestlogin lock")
+    locked(machine, "olga", True)
+    is_now("locked")
+    time.sleep(1.5)
+    machine.type("lemon")
+    machine.press("ret")
+    locked(machine, "olga", False)
+    is_now("unlocked")
+    assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+    step(machine, "the secrets are locked with the screen, and its password unlocks them")
+
+    typed(machine, "olga", "zestsecrets passwordless on", "lemon", "lemon")
+    configure(machine, '[autologin]\nuser = "olga"\nsession = "hyprland"\n')
+    before = machine.run("cat /proc/sys/kernel/random/boot_id")
+    machine.run("sudo systemctl reboot", check=False)
+    machine.boot(before)
+    machine.wait("the session", SEATED, lambda output: "olga user" in output)
+    is_now("unlocked")
+    assert machine.run(of("olga", LOOKUP)) == "hidden-word"
+    step(machine, "an automatic login unlocks the secrets when this was set up")
+
+
+def imports(machine):
+    begin(machine)
+    olga(machine, "lemon")
+    machine.wait("gnome-keyring-daemon", "pgrep -u olga -f gnome-keyring-daemon")
+    machine.run(of("olga", STORE))
+    machine.run(of("olga", "sh -c 'printf other-word | timeout 10 secret-tool store --label=Bank site bank user olga'"))
+    install_zestsecrets(machine)
+    leave(machine)
+    olga(machine, "lemon")
+    machine.wait("unlocked secrets", of("olga", "zestsecrets status"), lambda output: "secrets: unlocked" in output, 10)
+    said = typed(machine, "olga", "zestsecrets import --gnome", "lemon")
+    assert "added: 2" in said, said
+    assert machine.run(of("olga", "zestsecrets get site=mail")) == "hidden-word"
+    assert machine.run(of("olga", "zestsecrets get user=olga")) == "other-word"
+    step(machine, "the keyrings of GNOME Keyring are imported")
+
+    machine.run(of("olga", "sh -c 'systemctl --user stop zestsecrets.service; gnome-keyring-daemon --start --components=secrets; systemctl --user start zestsecrets.service'"))
+    typed(machine, "olga", "zestsecrets unlock", "lemon")
+    status = keyring(machine)
+    assert "use: another keyring" in status, status
+    said = machine.run(of("olga", "timeout 20 zestsecrets import --running"))
+    assert "added: 0" in said and "there already: 2" in said, said
+    step(machine, "the same entries are copied from a running GNOME Keyring")
+
 
 def gnome(machine):
     begin(machine)
@@ -689,6 +1264,16 @@ def gnome(machine):
     step(machine, "logging in unlocks the GNOME keyring")
 
 
+def open_wallet(machine):
+    time.sleep(1.5)
+    process = "/proc/$(pgrep -u olga -x Hyprland | head -1)"
+    login = machine.run(f"sudo cat {process}/environ | tr '\\0' '\\n' | grep ^PAM_KWALLET5_LOGIN=")
+    display = machine.run("sudo ls /run/user/$(id -u olga) | grep -m1 '^wayland-[0-9]*$'")
+    machine.run(of("olga", f"env {login} WAYLAND_DISPLAY={display} QT_QPA_PLATFORM=wayland HOME=/home/olga /usr/lib/pam_kwallet_init"))
+    ask = of("olga", "sh -c 'printf hidden-word | timeout 10 kwallet-query -w mail kdewallet && timeout 10 kwallet-query -r mail kdewallet'")
+    assert "hidden-word" in machine.run(ask)
+
+
 def kwallet(machine):
     machine.run("sudo pacman -R --noconfirm gnome-keyring")
     machine.run("printf '[Wallet]\nEnabled=true\nFirst Use=false\n' | sudo -u olga sh -c 'mkdir -p ~/.config; cat > ~/.config/kwalletrc'")
@@ -698,15 +1283,21 @@ def kwallet(machine):
     step(machine, "a session that does not set KWallet up ends with the logout")
     for word in ("lemon", "lemon"):
         olga(machine, word)
-        time.sleep(1.5)
-        process = "/proc/$(pgrep -u olga -x Hyprland | head -1)"
-        login = machine.run(f"sudo cat {process}/environ | tr '\\0' '\\n' | grep ^PAM_KWALLET5_LOGIN=")
-        display = machine.run("sudo ls /run/user/$(id -u olga) | grep -m1 '^wayland-[0-9]*$'")
-        machine.run(of("olga", f"env {login} WAYLAND_DISPLAY={display} QT_QPA_PLATFORM=wayland HOME=/home/olga /usr/lib/pam_kwallet_init"))
-        ask = of("olga", "sh -c 'printf hidden-word | timeout 10 kwallet-query -w mail kdewallet && timeout 10 kwallet-query -r mail kdewallet'")
-        assert "hidden-word" in machine.run(ask)
+        open_wallet(machine)
         leave(machine)
     step(machine, "logging in unlocks KWallet")
+
+    olga(machine, "lemon")
+    install_zestsecrets(machine)
+    open_wallet(machine)
+    machine.run(of("olga", "sh -c 'systemctl --user daemon-reload && systemctl --user start zestsecrets.socket zestsecrets.service'"))
+    typed(machine, "olga", "zestsecrets unlock", "lemon", "lemon")
+    status = keyring(machine)
+    assert "secrets: unlocked" in status and "use: another keyring" in status, status
+    said = machine.run(of("olga", "timeout 20 zestsecrets import --running"))
+    assert "added: 1" in said, said
+    assert machine.run(of("olga", "zestsecrets get user=mail")) == "hidden-word"
+    step(machine, "the passwords of a running KWallet are copied")
 
 
 SEARCH = """
@@ -798,9 +1389,31 @@ def security(machine):
     step(machine, "three wrong passwords lock the account for a time")
 
 
+def speaking(machine):
+    configure(machine, "speech = true\n")
+    loudest = lambda: max((abs(level) for (level,) in struct.iter_unpack("<h", SOUND.read_bytes()[44:][: SOUND.stat().st_size // 2 * 2 - 44])), default=0)
+    machine.boot()
+    assert loudest() < 100, "there is sound before the login screen"
+    begin(machine)
+    time.sleep(3)
+    programs = machine.run("sudo journalctl -b -t zestlogin --no-pager | grep -i espeak || true")
+    assert programs == "", programs
+    level = loudest()
+    assert level > 1000, f"nothing is said: the loudest sound is {level}"
+    step(machine, "the login screen is read aloud")
+
+
+SOUND = WORK / "speaking.wav"
+MORE = {
+    "speaking": ["-audiodev", f"wav,id=sound,path={SOUND}", "-device", "intel-hda", "-device", "hda-output,audiodev=sound"],
+    "seats": ["-device", "virtio-gpu-pci,id=second,xres=1024,yres=768", "-device", "qemu-xhci", "-device", "usb-kbd,display=second"],
+    "resting": ["-device", "virtio-multitouch-pci"],
+}
+
+
 def perform(number, part, base):
     name = part.__name__
-    with Machine(overlay(base, f"{name}.qcow2"), name, number) as machine:
+    with Machine(overlay(base, f"{name}.qcow2"), name, number, MORE.get(name, ())) as machine:
         try:
             machine.boot()
             install(machine)
@@ -815,8 +1428,9 @@ def perform(number, part, base):
 
 
 base = prepare()
-parts = [part for part in (login, others, lock, restart, monitors, backgrounds, settings, bus, console, secrets, gnome, kwallet, security) if part.__name__ in sys.argv[1:] or not sys.argv[1:]]
-with ThreadPoolExecutor() as pool:
+parts = [part for part in (login, others, lock, restart, monitors, backgrounds, settings, bus, console, endings, switching, hiding, automatic, fingers, x11, seats, resting, speaking, together, secrets, passwordless, imports, gnome, kwallet, security) if part.__name__ in sys.argv[1:] or not sys.argv[1:]]
+free = int(next(line for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable")).split()[1])
+with ThreadPoolExecutor(max(1, min(12, free // MEMORY_OF_ONE))) as pool:
     failures = [failure for failure in pool.map(perform, range(len(parts)), parts, [base] * len(parts)) if failure]
 if failures:
     sys.exit("Failed: " + ", ".join(failures))

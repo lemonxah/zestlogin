@@ -1,6 +1,6 @@
 use crate::describe::COLOURS;
 use crate::facts::{Facts, common_theme};
-use serde_json::{Map, Value as Json, json};
+use serde_json::{Map, Value as Json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -179,8 +179,29 @@ fn sort_one(facts: &Facts, id: &str, json: &Json, wanted: &mut Wanted) -> Result
             let value = json.as_str().unwrap_or_default();
             let (layout, variant) = value.split_once(' ').unwrap_or((value, ""));
             let part = |name: &str| (!name.is_empty()).then(|| name.to_owned());
-            let keyboard = json!({"layout": part(layout), "variant": part(variant)});
-            wanted.everyone.insert(id.into(), keyboard);
+            let keyboard = inner(&mut wanted.everyone, "keyboard")?;
+            keyboard.insert("layout".into(), part(layout).into());
+            keyboard.insert("variant".into(), part(variant).into());
+        }
+        "num-lock" => {
+            let on = match json.as_str() {
+                None => Json::Null,
+                Some("on") => true.into(),
+                Some("off") => false.into(),
+                Some(other) => return Err(format!("{other} is neither on nor off")),
+            };
+            inner(&mut wanted.everyone, "keyboard")?.insert(id.into(), on);
+        }
+        "autologin" => {
+            let mut parts = Map::new();
+            parts.insert("user".into(), json.clone());
+            if json.is_null() {
+                parts.insert("session".into(), Json::Null);
+            }
+            wanted.everyone.insert(id.into(), parts.into());
+        }
+        "screen-off-after" => {
+            wanted.everyone.insert(id.into(), number(json));
         }
         "users" => {
             let shown: Vec<String> = match json {
@@ -200,7 +221,8 @@ fn sort_one(facts: &Facts, id: &str, json: &Json, wanted: &mut Wanted) -> Result
             };
             wanted.everyone.insert("hidden-users".into(), hidden);
         }
-        "monitor" | "font" | "clock" | "date" => {
+        "monitor" | "font" | "clock" | "date" | "language" | "other-users" | "fingerprint"
+        | "power-buttons" | "lock-power-buttons" | "screen-keyboard" | "speech" => {
             wanted.everyone.insert(id.into(), json.clone());
         }
         _ => return Err(format!("{id} is not a setting")),
@@ -262,6 +284,7 @@ mod tests {
     use crate::describe::describe;
     use crate::sample::{facts, fields};
     use chrono::Local;
+    use serde_json::json;
     use std::collections::BTreeMap;
     use zestlogin::config::Picture;
 
@@ -325,7 +348,8 @@ mod tests {
                 "own.background": "/a.png", "own.monitors.DP-1": null, "own.fit": "spread",
                 "own.colours.accent": "#ffb779",
                 "users": ["kim"], "monitors.DP-3.scale": "1.25", "monitors.DP-3.rotation": "90",
-                "keyboard": "us intl", "arrangement": [["DP-1", "DP-3"]],
+                "keyboard": "us intl", "num-lock": "on", "autologin": "sam",
+                "screen-off-after": "0", "arrangement": [["DP-1", "DP-3"]],
             }),
         )
         .unwrap();
@@ -341,7 +365,9 @@ mod tests {
             json!({
                 "hidden-users": ["gone", "sam"],
                 "monitors": {"DP-3": {"scale": 1.25, "rotation": 90}},
-                "keyboard": {"layout": "us", "variant": "intl"},
+                "keyboard": {"layout": "us", "variant": "intl", "num-lock": true},
+                "autologin": {"user": "sam"},
+                "screen-off-after": 0,
                 "arrangement": [["DP-1", "DP-3"]],
             })
         );
@@ -418,6 +444,8 @@ mod tests {
             json!({"monitors.DP-1.mode": "big"}),
             json!({"arrangement": [["a b"]]}),
             json!({"users": "sam"}),
+            json!({"num-lock": "maybe"}),
+            json!({"x11-session-folders": ["/tmp"]}),
         ] {
             assert!(sorted(&facts, wrong.clone()).is_err(), "{wrong}");
         }

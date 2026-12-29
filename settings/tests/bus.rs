@@ -71,7 +71,7 @@ async fn the_service_is_started_by_the_bus_and_answers() {
     assert!(names.name_has_owner(name).await.unwrap());
     let description: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(description["protocol"], 1);
-    assert_eq!(description["pages"].as_array().unwrap().len(), 4);
+    assert_eq!(description["pages"].as_array().unwrap().len(), 5);
 
     for (method, words, reason) in [
         (

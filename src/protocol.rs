@@ -8,6 +8,7 @@ const LONGEST: u32 = 1 << 16;
 #[serde(rename_all = "kebab-case")]
 pub enum Request {
     Begin { user: String },
+    Touch { user: String },
     Answer { text: Zeroizing<String> },
     Start { session: Option<String> },
 }

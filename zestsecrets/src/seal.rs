@@ -29,6 +29,12 @@ pub struct Lock {
     pub key: Vec<u8>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Prepared {
+    lock: Lock,
+    outer: Key,
+}
+
 pub fn random<const N: usize>() -> std::io::Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
@@ -68,32 +74,52 @@ pub fn decrypt(
         .map_err(|_| Wrong)
 }
 
-impl Lock {
-    pub fn new(password: &[u8]) -> std::io::Result<(Self, Key)> {
-        let key = new_key()?;
-        let nonce = random::<24>()?;
-        let mut lock = Self {
+fn not_sealed(_: Wrong) -> std::io::Error {
+    std::io::Error::other("the key cannot be encrypted")
+}
+
+pub(crate) fn inner(found: &[u8]) -> Result<Key, Wrong> {
+    let key: &[u8; 32] = found.try_into().map_err(|_| Wrong)?;
+    Ok(Zeroizing::new(*key))
+}
+
+impl Prepared {
+    pub fn new(password: &[u8]) -> std::io::Result<Self> {
+        let lock = Lock {
             memory: *MEMORY.start(),
             passes: *PASSES.start(),
             lanes: *LANES.start(),
             salt: random::<SALT>()?.to_vec(),
-            nonce: nonce.to_vec(),
+            nonce: Vec::new(),
             key: Vec::new(),
         };
-        let failed = |_| std::io::Error::other("the key cannot be encrypted");
-        let outer = lock.derive(password).map_err(failed)?;
-        lock.key = encrypt(&outer, &nonce, KEY, &*key).map_err(failed)?;
+        let outer = lock.derive(password).map_err(not_sealed)?;
+        Ok(Self { lock, outer })
+    }
+
+    pub fn close(self) -> std::io::Result<(Lock, Key)> {
+        let key = new_key()?;
+        let nonce = random::<24>()?;
+        let lock = Lock {
+            nonce: nonce.to_vec(),
+            key: encrypt(&self.outer, &nonce, KEY, &*key).map_err(not_sealed)?,
+            ..self.lock
+        };
         Ok((lock, key))
+    }
+}
+
+impl Lock {
+    pub fn new(password: &[u8]) -> std::io::Result<(Self, Key)> {
+        Prepared::new(password)?.close()
     }
 
     pub fn open(&self, password: &[u8]) -> Result<Key, Wrong> {
         let outer = self.derive(password)?;
-        let found = decrypt(&outer, &self.nonce, KEY, &self.key)?;
-        let key: &[u8; 32] = found.as_slice().try_into().map_err(|_| Wrong)?;
-        Ok(Zeroizing::new(*key))
+        inner(&decrypt(&outer, &self.nonce, KEY, &self.key)?)
     }
 
-    fn derive(&self, password: &[u8]) -> Result<Key, Wrong> {
+    pub(crate) fn derive(&self, password: &[u8]) -> Result<Key, Wrong> {
         let is_usual = MEMORY.contains(&self.memory)
             && PASSES.contains(&self.passes)
             && LANES.contains(&self.lanes)
@@ -179,6 +205,14 @@ mod tests {
             assert_eq!(weak.derive(b"orange"), Err(Wrong));
         }
         assert!(lock.derive(b"orange").is_ok());
+    }
+
+    #[test]
+    fn a_prepared_lock_opens_with_its_password() {
+        let (lock, key) = Prepared::new(b"orange").unwrap().close().unwrap();
+        assert_eq!(lock.open(b"orange").unwrap(), key);
+        assert_eq!(lock.open(b"apple"), Err(Wrong));
+        assert!(Prepared::new(b"").is_err());
     }
 
     #[test]

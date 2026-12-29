@@ -1,10 +1,13 @@
-use crate::prompt::Prompt;
+use crate::config::Config;
+use crate::settings;
 use crate::transport::{ENCRYPTED, Offer, PLAIN, Transport};
 use crate::vault::{Attributes, Failure, Item, Outline, Vault, now};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, DBusError, OwnedObjectPath, OwnedVariant, Type, Variant, fdo, interface};
@@ -17,19 +20,10 @@ pub const ALIASES: &str = "/org/freedesktop/secrets/aliases";
 pub const SESSIONS: &str = "/org/freedesktop/secrets/session";
 pub const PROMPTS: &str = "/org/freedesktop/secrets/prompt";
 
-const ATTEMPTS: usize = 3;
 const COLLECTION_LABEL: &str = "org.freedesktop.Secret.Collection.Label";
 const ITEM_LABEL: &str = "org.freedesktop.Secret.Item.Label";
 const ITEM_ATTRIBUTES: &str = "org.freedesktop.Secret.Item.Attributes";
 const GENERIC: &str = "org.freedesktop.Secret.Generic";
-const DISPLAY: [&str; 6] = [
-    "DISPLAY",
-    "LANG",
-    "WAYLAND_DISPLAY",
-    "XAUTHORITY",
-    "XDG_CURRENT_DESKTOP",
-    "XDG_SESSION_TYPE",
-];
 
 #[derive(DBusError, Debug)]
 #[zbus(prefix = "org.freedesktop.Secret.Error")]
@@ -58,6 +52,15 @@ impl From<fdo::Error> for Problem {
     }
 }
 
+impl From<Problem> for fdo::Error {
+    fn from(problem: Problem) -> Self {
+        match problem {
+            Problem::Bus(zbus::Error::FDO(error)) => *error,
+            problem => Self::Failed(problem.to_string()),
+        }
+    }
+}
+
 impl From<io::Error> for Problem {
     fn from(error: io::Error) -> Self {
         fdo::Error::Failed(error.to_string()).into()
@@ -67,15 +70,16 @@ impl From<io::Error> for Problem {
 #[derive(Serialize, Deserialize, Type, Debug)]
 pub struct Secret {
     session: OwnedObjectPath,
-    parameters: Vec<u8>,
-    value: Vec<u8>,
-    content_type: String,
+    pub(crate) parameters: Vec<u8>,
+    pub(crate) value: Vec<u8>,
+    pub(crate) content_type: String,
 }
 
 #[derive(Clone)]
 enum Wish {
     Unlock(Vec<OwnedObjectPath>),
     Create { label: String, alias: String },
+    Delete(OwnedObjectPath),
 }
 
 struct Session {
@@ -88,11 +92,18 @@ struct Waiting {
     wish: Wish,
 }
 
+struct Shown {
+    owner: String,
+    task: AbortHandle,
+}
+
 pub struct State {
     pub vault: Vault,
     pub provider: bool,
+    pub problem: Option<String>,
     sessions: HashMap<String, Session>,
     prompts: HashMap<String, Waiting>,
+    shown: HashMap<String, Shown>,
     next: u64,
 }
 
@@ -100,7 +111,12 @@ pub struct State {
 pub struct Shared {
     state: Arc<Mutex<State>>,
     connection: Arc<OnceLock<Connection>>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+    screen: Arc<watch::Sender<bool>>,
+    config: Arc<watch::Sender<Config>>,
 }
+
+type Touched = BTreeSet<(String, Option<u64>)>;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Shape {
@@ -228,6 +244,14 @@ impl State {
         let ids = self.vault.outline().collections.keys();
         ids.map(|id| collection_path(id)).collect()
     }
+
+    fn delete(&mut self, path: &str) -> Result<(), Problem> {
+        if let Some((collection, id)) = self.item(path) {
+            return Ok(self.vault.remove_item(&collection, id)?);
+        }
+        let id = self.collection(path).ok_or(Failure::Missing)?;
+        Ok(self.vault.remove_collection(&id)?)
+    }
 }
 
 impl Shared {
@@ -236,12 +260,52 @@ impl Shared {
             state: Arc::new(Mutex::new(State {
                 vault,
                 provider: false,
+                problem: None,
                 sessions: HashMap::new(),
                 prompts: HashMap::new(),
+                shown: HashMap::new(),
                 next: 0,
             })),
             connection: Arc::new(OnceLock::new()),
+            turn: Arc::default(),
+            screen: Arc::new(watch::Sender::new(false)),
+            config: Arc::new(watch::Sender::new(Config::default())),
         }
+    }
+
+    pub fn connection(&self) -> Option<&Connection> {
+        self.connection.get()
+    }
+
+    pub async fn asking(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn.lock().await
+    }
+
+    pub fn config(&self) -> watch::Receiver<Config> {
+        self.config.subscribe()
+    }
+
+    pub fn configure(&self, config: Result<Config, String>) {
+        let problem = config.as_ref().err().cloned();
+        if let Some(problem) = &problem {
+            eprintln!("zestsecrets: {problem}");
+        }
+        self.state().problem = problem;
+        self.config.send_replace(config.unwrap_or_default());
+    }
+
+    pub fn screen(&self, is_locked: bool) {
+        self.screen.send_replace(is_locked);
+    }
+
+    pub async fn until_the_screen_is_open(&self) {
+        let _ = self.screen.subscribe().wait_for(|locked| !locked).await;
+    }
+
+    pub async fn lock(&self) {
+        let before = self.shape();
+        self.state().vault.lock();
+        self.announce(before).await;
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -280,21 +344,37 @@ impl Shared {
         let mut state = self.state();
         state.sessions.retain(|_, session| session.owner != owner);
         state.prompts.retain(|_, waiting| waiting.owner != owner);
+        state.shown.retain(|_, shown| {
+            let is_gone = shown.owner == owner;
+            if is_gone {
+                shown.task.abort();
+            }
+            !is_gone
+        });
     }
 
     pub async fn announce(&self, before: Shape) {
         let after = self.shape();
+        let touched = self.state().vault.touched();
         let Some(connection) = self.connection.get() else {
             return;
         };
-        if before != after
-            && let Err(error) = self.signal(connection, &before, &after).await
-        {
+        if before == after && touched.is_empty() {
+            return;
+        }
+        let told = self.signal(connection, &before, &after, &touched).await;
+        if let Err(error) = told {
             eprintln!("zestsecrets: a change is not announced: {error}");
         }
     }
 
-    async fn signal(&self, bus: &Connection, before: &Shape, after: &Shape) -> zbus::Result<()> {
+    async fn signal(
+        &self,
+        bus: &Connection,
+        before: &Shape,
+        after: &Shape,
+        touched: &Touched,
+    ) -> zbus::Result<()> {
         let empty = BTreeMap::new();
         let service = SignalEmitter::new(bus, SERVICE)?;
         let (old, new) = (&before.outline.collections, &after.outline.collections);
@@ -312,7 +392,9 @@ impl Shared {
         }
         for (id, items) in new {
             let was = old.get(id).unwrap_or(&empty);
-            if was == items && !relocked {
+            let has_other_items = !was.keys().eq(items.keys());
+            let is_touched = touched.iter().any(|(collection, _)| collection == id);
+            if !has_other_items && !relocked && !is_touched {
                 continue;
             }
             let collection = SignalEmitter::new(bus, collection_path(id))?;
@@ -322,8 +404,18 @@ impl Shared {
             for item in was.keys().filter(|item| !items.contains_key(item)) {
                 CollectionFace::item_deleted(&collection, item_path(id, *item)).await?;
             }
+            for item in items.keys().filter(|item| was.contains_key(item)) {
+                if touched.contains(&(id.clone(), Some(*item))) {
+                    CollectionFace::item_changed(&collection, item_path(id, *item)).await?;
+                    let emitter = SignalEmitter::new(bus, item_path(id, *item))?;
+                    let face = ItemFace(self.clone());
+                    face.label_changed(&emitter).await?;
+                    face.attributes_changed(&emitter).await?;
+                    face.modified_changed(&emitter).await?;
+                }
+            }
             let face = CollectionFace(self.clone());
-            if !was.keys().eq(items.keys()) {
+            if has_other_items {
                 face.items_changed(&collection).await?;
             }
             if relocked {
@@ -335,10 +427,10 @@ impl Shared {
             }
             ServiceFace::collection_changed(&service, collection_path(id)).await?;
         }
-        Ok(())
+        settings::announce(bus).await
     }
 
-    async fn change<T>(
+    pub async fn change<T>(
         &self,
         change: impl FnOnce(&mut State) -> Result<T, Problem>,
     ) -> Result<T, Problem> {
@@ -348,66 +440,19 @@ impl Shared {
         done
     }
 
-    async fn environment(&self) -> BTreeMap<String, String> {
-        let Some(connection) = self.connection.get() else {
-            return BTreeMap::new();
-        };
-        let found = connection
-            .call_method(
-                Some("org.freedesktop.systemd1"),
-                "/org/freedesktop/systemd1",
-                Some("org.freedesktop.DBus.Properties"),
-                "Get",
-                &("org.freedesktop.systemd1.Manager", "Environment"),
-            )
-            .await
-            .and_then(|reply| reply.body().deserialize::<OwnedVariant>())
-            .and_then(Vec::<String>::try_from);
-        let mut environment: BTreeMap<String, String> = found
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|pair| pair.split_once('='))
-            .filter(|(name, _)| DISPLAY.contains(name))
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect();
-        if environment.contains_key("WAYLAND_DISPLAY") {
-            environment.insert("XDG_SESSION_TYPE".into(), "wayland".into());
-        }
-        environment
-    }
-
-    async fn unlock(&self) -> io::Result<bool> {
-        let mut prompt = Prompt::open(&self.environment().await).await?;
-        let mut problem = None;
-        for _ in 0..ATTEMPTS {
-            let is_new = {
-                let state = self.state();
-                if !state.vault.is_locked() {
-                    return Ok(true);
-                }
-                !state.vault.exists()
-            };
-            let description = if is_new {
-                "Choose a password for your secrets. With your login password, logging in unlocks them."
-            } else {
-                "A program needs your secrets. Enter the password to unlock them."
-            };
-            let answer = prompt.ask(description, problem, is_new).await?;
-            let Some(password) = answer else {
-                return Ok(false);
-            };
-            let before = self.shape();
-            let unlocked = self.state().vault.unlock(&password);
-            match unlocked {
-                Ok(()) => {
-                    self.announce(before).await;
-                    return Ok(true);
-                }
-                Err(Failure::WrongPassword) => problem = Some("Wrong password"),
-                Err(error) => return Err(io::Error::other(error.to_string())),
+    async fn delete(&self, owner: &str, path: &str) -> Result<OwnedObjectPath, Problem> {
+        self.change(|state| {
+            if state.item(path).is_none() && state.collection(path).is_none() {
+                return Err(Failure::Missing.into());
             }
-        }
-        Ok(false)
+            if state.vault.is_locked() {
+                let target = self::path(path);
+                return Ok(state.prompt(owner.to_owned(), Wish::Delete(target)));
+            }
+            state.delete(path)?;
+            Ok(nothing())
+        })
+        .await
     }
 
     async fn fulfil(&self, wish: Wish) -> Option<Variant<'static>> {
@@ -433,6 +478,13 @@ impl Shared {
                     }
                 }
             }
+            Wish::Delete(path) => match self.change(|state| state.delete(path.as_str())).await {
+                Ok(()) => Some(Variant::from("")),
+                Err(error) => {
+                    eprintln!("zestsecrets: {path} is not deleted: {error}");
+                    None
+                }
+            },
         }
     }
 }
@@ -625,16 +677,11 @@ impl CollectionFace {
     #[zbus(out_args("prompt"))]
     async fn delete(
         &self,
+        #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<OwnedObjectPath, Problem> {
         self.0
-            .change(|state| {
-                let id = state
-                    .collection(emitter.path().as_str())
-                    .ok_or(Failure::Missing)?;
-                state.vault.remove_collection(&id)?;
-                Ok(nothing())
-            })
+            .delete(&sender(&header), emitter.path().as_str())
             .await
     }
 
@@ -666,8 +713,7 @@ impl CollectionFace {
         let attributes: HashMap<String, String> =
             wished(&mut properties, ITEM_ATTRIBUTES)?.unwrap_or_default();
         let owner = sender(&header);
-        let (made, collection) = self
-            .0
+        self.0
             .change(|state| {
                 let collection = state
                     .collection(emitter.path().as_str())
@@ -683,15 +729,9 @@ impl CollectionFace {
                     modified: time,
                 };
                 let made = state.vault.put(&collection, item, replace)?;
-                Ok((made, collection))
+                Ok((item_path(&collection, made.id), nothing()))
             })
-            .await?;
-        let item = item_path(&collection, made.id);
-        if !made.is_new {
-            let emitter = SignalEmitter::new(emitter.connection(), collection_path(&collection))?;
-            Self::item_changed(&emitter, item.clone()).await?;
-        }
-        Ok((item, nothing()))
+            .await
     }
 
     #[zbus(property)]
@@ -718,16 +758,12 @@ impl CollectionFace {
         label: String,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        let mut state = self.0.state();
         let path = emitter.path().as_str();
-        let id = state.collection(path).ok_or_else(|| missing(path))?;
-        let done = state.vault.edit(|contents| {
-            let collection = contents.collections.get_mut(&id).ok_or(Failure::Missing)?;
-            collection.label = label;
-            collection.modified = now();
-            Ok(())
+        let done = self.0.change(|state| {
+            let id = state.collection(path).ok_or_else(|| missing(path))?;
+            Ok(state.vault.rename(&id, label)?)
         });
-        done.map_err(|error| fdo::Error::Failed(error.to_string()))
+        Ok(done.await?)
     }
 
     #[zbus(property)]
@@ -768,14 +804,17 @@ impl ItemFace {
         Ok(item.map(read).unwrap_or_default())
     }
 
-    fn edit(&self, emitter: &SignalEmitter<'_>, change: impl FnOnce(&mut Item)) -> fdo::Result<()> {
-        let mut state = self.0.state();
+    async fn edit(
+        &self,
+        emitter: &SignalEmitter<'_>,
+        change: impl FnOnce(&mut Item),
+    ) -> fdo::Result<()> {
         let path = emitter.path().as_str();
-        let (collection, id) = state.item(path).ok_or_else(|| missing(path))?;
-        state
-            .vault
-            .change_item(&collection, id, change)
-            .map_err(|error| fdo::Error::Failed(error.to_string()))
+        let done = self.0.change(|state| {
+            let (collection, id) = state.item(path).ok_or_else(|| missing(path))?;
+            Ok(state.vault.change_item(&collection, id, change)?)
+        });
+        Ok(done.await?)
     }
 }
 
@@ -784,16 +823,11 @@ impl ItemFace {
     #[zbus(out_args("prompt"))]
     async fn delete(
         &self,
+        #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<OwnedObjectPath, Problem> {
         self.0
-            .change(|state| {
-                let (collection, id) = state
-                    .item(emitter.path().as_str())
-                    .ok_or(Failure::Missing)?;
-                state.vault.remove_item(&collection, id)?;
-                Ok(nothing())
-            })
+            .delete(&sender(&header), emitter.path().as_str())
             .await
     }
 
@@ -809,23 +843,25 @@ impl ItemFace {
         Ok((secret,))
     }
 
-    fn set_secret(
+    async fn set_secret(
         &self,
         secret: Secret,
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<(), Problem> {
-        let mut state = self.0.state();
-        let (collection, id) = state
-            .item(emitter.path().as_str())
-            .ok_or(Failure::Missing)?;
-        state.vault.contents()?;
-        let value = state.take(&secret, &sender(&header))?;
-        state.vault.change_item(&collection, id, |item| {
-            item.secret = value;
-            item.content_type = secret.content_type;
-        })?;
-        Ok(())
+        self.0
+            .change(|state| {
+                let (collection, id) = state
+                    .item(emitter.path().as_str())
+                    .ok_or(Failure::Missing)?;
+                state.vault.contents()?;
+                let value = state.take(&secret, &sender(&header))?;
+                Ok(state.vault.change_item(&collection, id, |item| {
+                    item.secret = value;
+                    item.content_type = secret.content_type;
+                })?)
+            })
+            .await
     }
 
     #[zbus(property)]
@@ -853,6 +889,7 @@ impl ItemFace {
         self.edit(&emitter, |item| {
             item.attributes = attributes.into_iter().collect();
         })
+        .await
     }
 
     #[zbus(property)]
@@ -866,7 +903,7 @@ impl ItemFace {
         label: String,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        self.edit(&emitter, |item| item.label = label)
+        self.edit(&emitter, |item| item.label = label).await
     }
 
     #[zbus(property, name = "Type")]
@@ -915,6 +952,23 @@ impl PromptFace {
         let waiting = state.prompts.remove(name).ok_or(Failure::Missing)?;
         Ok(waiting.wish)
     }
+
+    fn end(&self, header: &Header<'_>, emitter: &SignalEmitter<'_>) -> bool {
+        let mut state = self.0.state();
+        let name = emitter.path().as_str();
+        let owner = sender(header);
+        if !state
+            .shown
+            .get(name)
+            .is_some_and(|shown| shown.owner == owner)
+        {
+            return false;
+        }
+        if let Some(shown) = state.shown.remove(name) {
+            shown.task.abort();
+        }
+        true
+    }
 }
 
 #[interface(name = "org.freedesktop.Secret.Prompt")]
@@ -928,17 +982,25 @@ impl PromptFace {
         let wish = self.take(&header, &emitter)?;
         let shared = self.0.clone();
         let emitter = emitter.into_owned();
-        tokio::spawn(async move {
+        let name = emitter.path().to_string();
+        let task = tokio::spawn(async move {
             let dismissed = match &wish {
                 Wish::Unlock(_) => Variant::from(Vec::<OwnedObjectPath>::new()),
                 Wish::Create { .. } => Variant::from(nothing()),
+                Wish::Delete(_) => Variant::from(""),
             };
             let result = shared.fulfil(wish).await;
+            shared.state().shown.remove(emitter.path().as_str());
             let (failed, result) = (result.is_none(), result.unwrap_or(dismissed));
             if let Err(error) = Self::completed(&emitter, failed, result).await {
                 eprintln!("zestsecrets: a prompt is not answered: {error}");
             }
         });
+        let shown = Shown {
+            owner: sender(&header),
+            task: task.abort_handle(),
+        };
+        self.0.state().shown.insert(name, shown);
         Ok(())
     }
 
@@ -947,7 +1009,9 @@ impl PromptFace {
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<(), Problem> {
-        self.take(&header, &emitter)?;
+        if !self.end(&header, &emitter) {
+            self.take(&header, &emitter)?;
+        }
         Self::completed(&emitter, true, Variant::from("")).await?;
         Ok(())
     }

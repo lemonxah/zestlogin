@@ -5,10 +5,12 @@ use chrono::{DateTime, Local};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use zestlogin::config::{self, Config, Picture, Rotation};
+use zestlogin::config::{self, Config, Picture, Rotation, ScreenKeyboard};
 use zestlogin::layout::Fit;
 use zestlogin::look;
 use zestlogin::palette::Palette;
+use zestlogin::power::Power;
+use zestlogin::words::LANGUAGES;
 use zestwall_engine::Falling;
 
 const SCALES: [f64; 9] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0];
@@ -20,6 +22,34 @@ const DATES: [&str; 6] = [
     "%-d %B %Y",
     "%d/%m/%Y",
     "%Y-%m-%d",
+];
+const RESTS: [(u32, &str); 7] = [
+    (60, "After 1 minute"),
+    (120, "After 2 minutes"),
+    (300, "After 5 minutes"),
+    (600, "After 10 minutes"),
+    (900, "After 15 minutes"),
+    (1800, "After 30 minutes"),
+    (0, "Never"),
+];
+const NAMES: [(&str, &str); 17] = [
+    ("af", "Afrikaans"),
+    ("cs", "Čeština"),
+    ("da", "Dansk"),
+    ("de", "Deutsch"),
+    ("en", "English"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("it", "Italiano"),
+    ("ja", "日本語"),
+    ("nl", "Nederlands"),
+    ("pl", "Polski"),
+    ("pt", "Português"),
+    ("ru", "Русский"),
+    ("sv", "Svenska"),
+    ("tr", "Türkçe"),
+    ("uk", "Українська"),
+    ("zh", "中文"),
 ];
 const PICTURES: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 const FILMS: [&str; 9] = [
@@ -294,6 +324,17 @@ fn monitors_page(facts: &Facts, config: &Config) -> Json {
         "value": config.monitor, "unset": "On the largest monitor",
         "options": with_current(options, config.monitor.as_deref()),
     }));
+    let rest = config.screen_off_after.to_string();
+    let rests = RESTS
+        .iter()
+        .map(|(seconds, label)| choice(seconds.to_string(), *label))
+        .collect();
+    fields.push(json!({
+        "id": "screen-off-after", "label": "Turn off", "type": "choice",
+        "help": "When nobody uses the login screen. A key, the pointer or a touch turns the monitors on.",
+        "value": rest, "usual": Config::default().screen_off_after.to_string(),
+        "options": with_current(rests, Some(&rest)),
+    }));
     let mut groups = vec![json!({"title": "All monitors", "admin": true, "fields": fields})];
     let known = facts.known(config);
     groups.extend(known.iter().map(|name| monitor_group(name, facts, config)));
@@ -315,15 +356,40 @@ fn input_page(facts: &Facts, config: &Config, now: &DateTime<Local>) -> Json {
         .collect();
     let fonts = facts.fonts.iter().map(|name| choice(name, name)).collect();
     let usual = Config::default();
+    let num_lock = keyboard.num_lock.map(|on| if on { "on" } else { "off" });
+    let boards = ScreenKeyboard::ALL.map(|when| {
+        let label = match when {
+            ScreenKeyboard::Auto => "Opens with the first touch",
+            ScreenKeyboard::Always => "Open from the start",
+            ScreenKeyboard::Never => "Never shown",
+        };
+        choice(when.name(), label)
+    });
+    let language = (!config.language.is_empty()).then(|| config.language.clone());
+    let languages = NAMES
+        .iter()
+        .filter(|(name, _)| *name == "en" || LANGUAGES.iter().any(|(known, _)| known == name))
+        .map(|(name, label)| choice(*name, *label))
+        .collect();
     json!({
         "title": "Keyboard and time",
         "groups": [
-            {"title": "Keyboard", "admin": true, "note": "The lock screen uses the layout of your desktop.", "fields": [
+            {"title": "Keyboard", "admin": true, "note": "The lock screen uses the layout and Num Lock of your desktop.", "fields": [
                 {"id": "keyboard", "label": "Layout", "type": "choice", "value": layout,
-                 "unset": "English (US)",
+                 "unset": "Layout of the system",
                  "options": with_current(layouts, layout.as_deref())},
+                {"id": "num-lock", "label": "Num Lock", "type": "choice", "value": num_lock,
+                 "unset": "Off at the start",
+                 "options": [choice("on", "On"), choice("off", "Off")]},
+                {"id": "screen-keyboard", "label": "On-screen keyboard", "type": "choice",
+                 "help": "Its button is at the top of the panel, unless it is never shown.",
+                 "value": config.screen_keyboard.name(), "usual": usual.screen_keyboard.name(),
+                 "options": boards},
             ]},
-            {"title": "Time and font", "admin": true, "fields": [
+            {"title": "Language, time and font", "admin": true, "fields": [
+                {"id": "language", "label": "Language", "type": "choice", "value": language,
+                 "unset": "Language of the system",
+                 "options": with_current(languages, language.as_deref())},
                 {"id": "clock", "label": "Time", "type": "choice", "value": config.clock,
                  "usual": usual.clock, "options": times(&CLOCKS, &config.clock, now)},
                 {"id": "date", "label": "Date", "type": "choice", "value": config.date,
@@ -352,12 +418,46 @@ fn users_page(facts: &Facts, config: &Config) -> Json {
             }
         })
         .collect();
+    let automatic = Some(config.autologin.user.as_str()).filter(|name| !name.is_empty());
+    let usual = Config::default();
     json!({
         "title": "Users",
         "groups": [{"title": "Users", "admin": true, "note": "The lock screen shows only you.", "fields": [
             {"id": "users", "label": "Shown on the login screen", "type": "several",
              "help": "A hidden user can still log in by typing the name.",
              "value": shown, "usual": names, "options": options},
+            {"id": "other-users", "label": "Type a name", "type": "toggle",
+             "help": "Shows an entry for users who are not in the list.",
+             "value": config.other_users, "usual": usual.other_users},
+        ]}, {"title": "Without a password", "admin": true, "fields": [
+            {"id": "autologin", "label": "Log in when the computer starts", "type": "choice",
+             "help": "Everyone who can switch the computer on can then use this account.",
+             "value": automatic, "unset": "Nobody",
+             "options": with_current(options.clone(), automatic)},
+            {"id": "fingerprint", "label": "Fingerprint", "type": "toggle",
+             "help": "Reads a finger while the password is asked, if there is a reader and fprintd.",
+             "value": config.fingerprint, "usual": usual.fingerprint},
+        ]}],
+    })
+}
+
+fn access_page(config: &Config) -> Json {
+    let usual = Config::default();
+    let names = |powers: &[Power]| powers.iter().map(|power| power.name()).collect::<Vec<_>>();
+    let options = Power::ALL.map(|power| choice(power.name(), power.title()));
+    json!({
+        "title": "Buttons and speech",
+        "groups": [{"title": "Power buttons", "admin": true, "note": "The keys F10, F11 and F12 work only for the buttons that are shown.", "fields": [
+            {"id": "power-buttons", "label": "On the login screen", "type": "several",
+             "value": names(&config.power_buttons), "usual": names(&usual.power_buttons),
+             "options": options},
+            {"id": "lock-power-buttons", "label": "On the lock screen", "type": "several",
+             "value": names(&config.lock_power_buttons), "usual": names(&usual.lock_power_buttons),
+             "options": options},
+        ]}, {"title": "Speech", "admin": true, "fields": [
+            {"id": "speech", "label": "Read the screen aloud", "type": "toggle",
+             "help": "Needs espeak-ng or spd-say. F1 switches it on both screens. Passwords are not read.",
+             "value": config.speech, "usual": usual.speech},
         ]}],
     })
 }
@@ -382,6 +482,7 @@ pub fn describe(facts: &Facts, now: &DateTime<Local>) -> Json {
             monitors_page(facts, &config),
             input_page(facts, &config, now),
             users_page(facts, &config),
+            access_page(&config),
         ],
     })
 }
@@ -408,6 +509,12 @@ mod tests {
         assert_eq!(value("keyboard"), "us intl");
         assert_eq!(value("users"), json!(["sam"]));
         assert_eq!(value("own.colours.accent"), "#8cc4ff");
+        assert_eq!(value("screen-off-after"), "300");
+        assert_eq!(value("autologin"), Json::Null);
+        assert_eq!(
+            value("lock-power-buttons"),
+            json!(["suspend", "restart", "shut-down"])
+        );
         for (id, field) in &fields {
             assert_eq!(
                 field["admin"] == true,
@@ -421,6 +528,16 @@ mod tests {
                     .any(|option| option["value"] == field["value"]);
                 assert!(is_there, "the value of {id} is not an option");
             }
+        }
+    }
+
+    #[test]
+    fn every_language_has_a_name() {
+        for (language, _) in LANGUAGES {
+            assert!(
+                NAMES.iter().any(|(name, _)| *name == language),
+                "{language}"
+            );
         }
     }
 

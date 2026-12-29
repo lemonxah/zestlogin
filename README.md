@@ -12,6 +12,9 @@ This repository also has [zestsecrets](zestsecrets/README.md), a keyring that is
 - libinput, libseat and libxkbcommon
 - polkit, for the restart, shut down and suspend buttons, and for changes in the settings app
 - ffmpeg and bubblewrap, only for GIFs and videos as background
+- fprintd with its PAM module, only for fingerprints
+- espeak-ng or speech-dispatcher, only for speech
+- Xorg, only for X11 sessions
 
 Ubuntu 24.04 does not let `bwrap` work for normal users, so GIFs and videos do not play as background. Ubuntu has a profile that allows it:
 
@@ -71,13 +74,23 @@ It is used from the next start. To go back, disable zestlogin and enable the ear
 | Key | Action |
 | --- | --- |
 | Enter | Log in |
-| Escape | Clear the password, close the session list |
+| Escape | Clear the password, close the session list, go back to the last user or to the locked session |
+| F1 | Switch [speech](#speech) on or off |
 | F2 | Next session |
-| F3 | Next user |
+| F3 | Next user. After the last one comes "Other user", where the name is typed. On the lock screen: [switch the user](#switch-the-user) |
 | F4 | Arrange the monitors |
+| F5 | Next keyboard layout, when there is more than one |
+| F6 | Show or hide the keyboard on the screen |
+| F7 | Show or hide the password |
 | F10 | Suspend |
 | F11, twice | Restart |
 | F12, twice | Shut down |
+
+The upper edge of the panel shows the layout of the keyboard and, on laptops, the charge of the battery. Buttons do the same as the keys.
+
+The keyboard on the screen appears after a touch. With a mouse, press F6 or its button. A touch screen belongs to the monitor that udev names in `WL_OUTPUT`, otherwise to the built-in one, otherwise to the one with the password field.
+
+When a session ends within 5 seconds, crashes, or fails within a minute, the login screen says so. What the session has written is in the journal: `journalctl -t zestlogin-session`.
 
 ## Arrange the monitors
 
@@ -112,6 +125,7 @@ Differences from the login screen:
 
 - Only your user is shown, and the name of the session cannot be changed
 - F4 and its button are left out. The compositor of the session arranges the monitors
+- F5 is left out. The compositor of the session changes the layout, and the lock screen shows which one is used
 - Enter without a password does nothing. On the login screen it counts as a wrong password
 
 [zestshell](https://github.com/lemonxah/zestshell) can dim, lock and turn off the screens when nothing is used, and locks before the computer sleeps and after `loginctl lock-session`. Its page Idle is in the same section of the settings app. Without zestshell, use hypridle with this `~/.config/hypr/hypridle.conf`:
@@ -130,6 +144,54 @@ listener {
 ```
 
 If `zestlogin lock` crashes or is killed, the session stays locked. Hyprland then shows how to open it from a text console. To be able to start `zestlogin lock` again from there instead, set `misc.allow_session_lock_restore` to `true`.
+
+## Switch the user
+
+```
+zestlogin switch
+```
+
+This locks the running session and shows a login screen on another console, from `tty7` to `tty12`. F3 or the button with two people on the lock screen does the same. Escape goes back.
+
+A user who logs in and already has a session gets that session back, without a second password. This is also the case for the session that was locked. When the shown session ends, the login screen or the session from which it was started is shown.
+
+It needs the login service and works on the first seat. Text consoles are not locked.
+
+## Fingerprint
+
+When `pam_fprintd.so` is installed and the user has enrolled a finger with `fprintd-enroll`, the login screen and the lock screen take the finger and the password at the same time. A login screen or lock screen on a console that is not shown takes no finger. `fingerprint = false` switches this off. The rules are in `/usr/lib/pam.d/zestlogin-fingerprint`. An `/etc/pam.d/zestlogin-fingerprint` is used instead, also with other modules that need no typing. After three refusals, which with `pam_fprintd` are nine wrong fingers, only the password is taken until the next login or lock.
+
+If `pam_fprintd.so` is also in the common rules of the system, such as `/etc/pam.d/system-auth`, take it out there. Otherwise the password is asked only after the finger.
+
+## Log in automatically
+
+```toml
+[autologin]
+user = "me"
+session = "hyprland"
+```
+
+The user is logged in once after each start of the computer. After logging out, the login screen is shown. `session` is the name of a file in a session folder without `.desktop`, with `x11:` in front for X11 sessions. Without it, the last session of the user is started. `root` is not logged in. Anyone who starts the computer can use the account. For the keyring, see [Keyrings](#keyrings).
+
+## Several seats
+
+A seat is a monitor with its own keyboard and mouse. zestlogin shows a login screen on each seat that has a graphics card. This attaches a second graphics card and a keyboard to a new seat:
+
+```
+loginctl seat-status seat0
+sudo loginctl attach seat1 /sys/devices/…/drm/card1
+sudo loginctl attach seat1 /sys/devices/…/usb1/1-2
+```
+
+If the seat does not appear, restart the computer. `sudo loginctl flush-devices` undoes all of it. Other seats have no text consoles, so they have no user switching, no text login and no console sessions.
+
+## Speech
+
+F1 reads the login screen and the lock screen aloud: the user, the session, what the field is for, messages and the result. It says that a letter was typed, not which one. `speech = true` starts with it. It needs `espeak-ng` or `spd-say`.
+
+## Languages
+
+The language of the system in `LANG` or `/etc/locale.conf` is used, for the texts and for the date. There are Afrikaans, Chinese, Czech, Danish, Dutch, English, French, German, Italian, Japanese, Polish, Portuguese, Russian, Spanish, Swedish, Turkish and Ukrainian. `language = "de"` sets another one. Messages of PAM are in the language of PAM. The translations have not been checked by native speakers. They are in `data/languages`.
 
 ## Background, colours and picture
 
@@ -203,7 +265,7 @@ danger = "#ffa8a3"
 The settings app of [zestshell](https://github.com/lemonxah/zestshell) shows the settings of zestlogin as "Login & Lock". `zestshell-settings zestlogin` opens them. zestlogin works without it.
 
 - Your own background, effects, colours and picture, as with `zestlogin look`. They need no password.
-- For all users: the arrangement, mode, scale and rotation of the monitors, the keyboard layout, the time, the font and the users that are listed. They are saved in `/etc/zestlogin/config.toml` and need the password of an administrator. Of these, the lock screen uses the monitor of the password field, the backgrounds of the monitors, the time and the font. Comments and other keys in the file are kept.
+- For all users: the arrangement, mode, scale and rotation of the monitors, the keyboard layout, Num Lock, the time, the language, the font, the users that are listed, automatic login, fingerprints, speech, the power buttons, and when the monitors are switched off. They are saved in `/etc/zestlogin/config.toml` and need the password of an administrator. Of these, the lock screen uses the monitor of the password field, the backgrounds of the monitors, the time, the language, the font, fingerprints, speech and its own power buttons. Comments and other keys in the file are kept.
 
 The settings are described and changed by `/usr/lib/zestlogin/settings`, a program that D-Bus starts as `org.zest.Login` on the session bus of the user. It ends after 30 seconds without use. Changes for all users go to `zestlogin configure`, which polkit starts as root for administrators.
 
@@ -221,7 +283,15 @@ busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DB
 | --- | --- | --- |
 | `monitor` | the largest one | Name of the monitor with the password field, such as `"DP-3"` |
 | `monitors` | none | Mode, scale, rotation and background of a monitor, see below |
-| `keyboard` | `us` | Keyboard layout, see below |
+| `keyboard` | that of the system | Keyboard layout, see below |
+| `screen-keyboard` | `"auto"` | The keyboard on the screen: `"auto"` after a touch, `"always"` or `"never"` |
+| `screen-off-after` | `300` | Seconds without use after which the login screen switches the monitors off. `0` is never. The lock screen does not use it |
+| `language` | that of the system | Language, such as `"de"` |
+| `speech` | `false` | Read the screen aloud |
+| `fingerprint` | `true` | Take a finger when a reader is set up |
+| `power-buttons` | all three | Buttons and keys of the login screen: `"suspend"`, `"restart"`, `"shut-down"` |
+| `lock-power-buttons` | all three | The same for the lock screen |
+| `autologin` | none | User who is logged in at the start, see [Log in automatically](#log-in-automatically) |
 | `background` | none | Background for users who have not set one: a picture, GIF or video |
 | `background-fit` | `"auto"` | `"auto"`, `"spread"` or `"repeat"`, as for `--fit` above |
 | `effects` | none | Effects for users who have not set them, see below |
@@ -229,8 +299,10 @@ busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DB
 | `font` | `"Fira Sans"` | Font family |
 | `clock` | `"%H:%M"` | Format of the time |
 | `date` | `"%A, %-d %B"` | Format of the date |
-| `hidden-users` | `[]` | Users that are not shown |
+| `hidden-users` | `[]` | Users that are not shown. They can still type their name |
+| `other-users` | `true` | Whether a name can be typed |
 | `session-folders` | the `wayland-sessions` folders | Where Wayland sessions are looked for |
+| `x11-session-folders` | the `xsessions` folders | Where X11 sessions are looked for |
 | `console-session-folders` | `/etc/zestlogin/console-sessions`, `/usr/share/zestlogin/console-sessions` | Where console sessions are looked for |
 
 The file is read each time the login screen starts. An example:
@@ -249,6 +321,7 @@ layout = "us"
 variant = "intl"
 model = "pc105"
 options = "caps:escape"
+num-lock = true
 
 [effects]
 ripples = true
@@ -265,14 +338,14 @@ Tables such as `[monitors.DP-3]` come after the other keys. Each key in them is 
 - `scale` is between 0.5 and 4
 - `rotation` is how far the monitor is turned clockwise: 0, 90, 180 or 270 degrees
 - `background` is the background of this monitor for users who have not set one
-- `keyboard` takes the names of xkeyboard-config
+- `keyboard` takes the names of xkeyboard-config. `layout = "us,ru"` has two layouts, which F5 switches. Without `layout`, the settings of the system are used: `/etc/vconsole.conf`, `/etc/default/keyboard` or `/etc/X11/xorg.conf.d/00-keyboard.conf`, and `us` if there are none. Without `num-lock`, Num Lock stays as it is
 - `effects` takes the same values as the options of `zestlogin look`. `ripples`, `gas` and `particles` are `true` or `false`
 
 The names of the monitors are in `/sys/class/drm`, after `card0-` or `card1-`.
 
 When the graphical login screen fails twice, or shows nothing for 30 seconds, a text login is shown on the same console. It starts the login shell.
 
-The rules for logging in are in `/usr/lib/pam.d/zestlogin`. To change them, copy the file to `/etc/pam.d/zestlogin`.
+The rules for logging in are in `/usr/lib/pam.d/zestlogin`. To change them, copy the file to `/etc/pam.d/zestlogin`. `zestlogin-autologin`, `zestlogin-fingerprint` and `zestlogin-kwallet` in the same folder include it. On Debian and Ubuntu they have copies of its lines instead, because PAM there does not find included files in `/usr/lib/pam.d`, so change them too.
 
 ## Keyrings
 
@@ -280,7 +353,7 @@ A keyring is unlocked with the login password when it is installed and has the s
 
 | Keyring | Condition |
 | --- | --- |
-| zestsecrets | The user has run `systemctl --user enable --now zestsecrets` |
+| zestsecrets | `zestsecrets` is installed |
 | GNOME Keyring | `gnome-keyring` is installed |
 | KWallet | `kwallet-pam` is installed, and the user has a `kwalletrc` without `Enabled=false`, or wallets in `~/.local/share/kwalletd` |
 
@@ -288,7 +361,9 @@ KWallet also needs `/usr/lib/pam_kwallet_init` to run inside the session. Plasma
 
 One program at a time provides `org.freedesktop.secrets`, which is where programs look for passwords. With more than one keyring, disable those that are not wanted.
 
-After a login without a password, such as with a fingerprint, the keyrings stay locked.
+After a login without a password, with a fingerprint or an automatic one, the keyrings stay locked. zestsecrets can be unlocked at such logins too: [`zestsecrets passwordless on`](zestsecrets/README.md#login-without-a-password).
+
+The password on the lock screen also unlocks zestsecrets, when it was locked while the session was running. A fingerprint on the lock screen does not.
 
 ## Console sessions
 
@@ -304,15 +379,22 @@ Exec=bash -l
 
 To hide `zestterm-tty`, put a `zestterm-tty.desktop` with `Hidden=true` below `[Desktop Entry]` into the same folder.
 
+## X11 sessions
+
+When `Xorg` is installed, the sessions in `/usr/share/xsessions` are listed after the Wayland sessions. The X server runs as the user and accepts only programs of that user. Before the session starts, `~/.xprofile` is read by the shell and `~/.Xresources` by `xrdb`.
+
+`zestlogin lock` and `zestlogin switch` do not work in X11 sessions, because X11 has no lock that programs cannot get around. Use the lock of the desktop there.
+
 ## Problems
 
-Messages are in the journal: `journalctl -b -t zestlogin`. If the screen stays black, log in on a text console with Ctrl+Alt+F2.
+Messages are in the journal: `journalctl -b -t zestlogin`, and those of the sessions: `journalctl -b -t zestlogin-session`. If the screen stays black, log in on a text console with Ctrl+Alt+F2.
 
 ## Security
 
 - The password goes from the login screen to a process that runs as root and lives for one login. PAM checks it. It is not written to a file or to the journal.
 - The compositor of the login screen accepts one program, which it starts itself. There is no socket for others.
 - Only root and the user `zestlogin` can connect to the service. The login screen names a session from the session folders and cannot send a command.
+- Every user can connect to `/run/zestlogin/control`. It lets the user whose session is shown and locked ask for another login screen. Only root can open a lock through it, which the login service does after PAM has accepted the user again. `loginctl unlock-session` does not open the lock.
 - Pictures and themes of users are read by the login screen, not by root.
 - `zestlogin configure` is the only part of the settings that runs as root. It takes no options, accepts only the settings listed under [Settings app](#settings-app) and checks each value. The login service has no D-Bus interface.
 - GIFs and videos are decoded by `ffmpeg` in a sandbox of `bubblewrap`. It has no network and sees no files except those in `/usr` and the video.
@@ -333,17 +415,17 @@ Not covered:
 
 ## Limits
 
-- The service uses the first console (`tty1`) and one seat.
+- The first login screen is on `tty1`, those for other users on `tty7` to `tty12`.
+- Speech is not the interface of screen readers such as Orca, and does not support braille displays.
+- Fingerprints are tested with a stand-in for the reader, not with a real one.
 - After a lockout has ended, the first attempt can still be refused.
 - The folders in `/var/lib/zestlogin/users` can be created by every user. A user can take the folder of another one, whose own background is then not shown. Files that belong to another user are not read.
-- X11 sessions are not listed.
-- The lock screen does not unlock keyrings that were locked while the session was running.
-- The monitors are not switched off when nobody logs in. Videos and effects keep running.
+- The lock screen does not unlock GNOME Keyring and KWallet when they were locked while the session was running.
 - Monitors are arranged in rows. The monitors of the lowest row have their upper edges in line, those of the other rows their lower edges.
 - Backgrounds are shown in SDR. Pictures can have up to 64 MB, GIFs and videos up to 512 MB.
 - Without a graphics driver for Vulkan or OpenGL, only the first picture of a video is shown and there are no effects.
 - The login screen is shown in SDR.
-- Touch screens and drawing tablets are not used.
+- Drawing tablets are not used.
 
 ## Build
 

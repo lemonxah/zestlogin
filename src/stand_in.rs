@@ -11,6 +11,7 @@ pub enum Step {
     Secret(&'static str, &'static str),
     Visible(&'static str, &'static str),
     Refuse,
+    Wait,
     Fail(&'static str),
 }
 
@@ -23,9 +24,11 @@ pub struct Started {
 #[derive(Clone, Default)]
 pub struct StandIn {
     pub steps: Vec<Step>,
+    pub touches: Option<Vec<Step>>,
     pub delay: Duration,
     pub started: Arc<Mutex<Option<Started>>>,
     pub begun: Arc<Mutex<Vec<String>>>,
+    pub touched: Arc<Mutex<Vec<String>>>,
 }
 
 impl StandIn {
@@ -44,18 +47,34 @@ impl StandIn {
     }
 
     fn serve(self, mut stream: UnixStream) -> std::io::Result<()> {
-        let Request::Begin { user } = receive(&mut stream)? else {
-            return Ok(());
+        let (user, steps) = match receive(&mut stream)? {
+            Request::Begin { user } => {
+                if let Ok(mut begun) = self.begun.lock() {
+                    begun.push(user.clone());
+                }
+                (user, &self.steps)
+            }
+            Request::Touch { user } => {
+                if let Ok(mut touched) = self.touched.lock() {
+                    touched.push(user.clone());
+                }
+                match &self.touches {
+                    Some(steps) => (user, steps),
+                    None => return send(&mut stream, &News::Refused { reason: None }),
+                }
+            }
+            _ => return Ok(()),
         };
-        if let Ok(mut begun) = self.begun.lock() {
-            begun.push(user.clone());
-        }
-        for step in &self.steps {
+        for step in steps {
             let (secret, prompt, right) = match *step {
                 Step::Info(text) | Step::Error(text) => {
                     let error = matches!(step, Step::Error(_));
                     let text = text.into();
                     send(&mut stream, &News::Note { error, text })?;
+                    continue;
+                }
+                Step::Wait => {
+                    thread::sleep(self.delay);
                     continue;
                 }
                 Step::Refuse => return send(&mut stream, &News::Refused { reason: None }),

@@ -14,6 +14,8 @@ const IGNORE: c_int = 25;
 const NEW: c_int = 6;
 const OLD: c_int = 7;
 const UPDATE: c_int = 0x2000;
+const REINITIALIZE: c_int = 0x8;
+const REFRESH: c_int = 0x10;
 
 type Handle = *mut c_void;
 type Password = Zeroizing<Vec<u8>>;
@@ -77,7 +79,7 @@ unsafe fn user(handle: Handle) -> Option<User> {
     User::from_name(name).ok().flatten()
 }
 
-fn hand_over(user: &User, command: &str, words: &[u8]) {
+fn hand_over(user: &User, command: &str, words: &[u8]) -> bool {
     let child = Command::new(PROGRAM)
         .args([command, &user.uid.to_string(), &user.gid.to_string()])
         .env_clear()
@@ -88,12 +90,13 @@ fn hand_over(user: &User, command: &str, words: &[u8]) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    if let Ok(mut child) = child {
-        if let Some(mut input) = child.stdin.take() {
-            let _ = input.write_all(words);
-        }
-        let _ = child.wait();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    if let Some(mut input) = child.stdin.take() {
+        let _ = input.write_all(words);
     }
+    child.wait().is_ok_and(|status| status.success())
 }
 
 #[unsafe(no_mangle)]
@@ -116,9 +119,29 @@ unsafe extern "C" fn pam_sm_open_session(
     _: c_int,
     _: *const *const c_char,
 ) -> c_int {
+    let password = unsafe { kept(handle) };
+    if let Some(user) = unsafe { user(handle) } {
+        let is_open = password.is_some_and(|password| hand_over(&user, "login", &password));
+        if !is_open {
+            hand_over(&user, "passwordless-login", &[]);
+        }
+    }
+    IGNORE
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pam_sm_setcred(
+    handle: Handle,
+    flags: c_int,
+    _: c_int,
+    _: *const *const c_char,
+) -> c_int {
+    if flags & (REINITIALIZE | REFRESH) == 0 {
+        return IGNORE;
+    }
     let found = unsafe { kept(handle).zip(user(handle)) };
     if let Some((password, user)) = found {
-        hand_over(&user, "login", &password);
+        hand_over(&user, "reopen", &password);
     }
     IGNORE
 }
@@ -171,4 +194,4 @@ macro_rules! ignored {
     };
 }
 
-ignored!(pam_sm_setcred pam_sm_acct_mgmt);
+ignored!(pam_sm_acct_mgmt);

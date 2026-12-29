@@ -11,9 +11,24 @@ use std::path::Path;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 const LONGEST: u64 = 1 << 20;
-const PLAIN: [&str; 5] = ["monitor", "font", "clock", "date", "hidden-users"];
+const PLAIN: [&str; 13] = [
+    "monitor",
+    "font",
+    "clock",
+    "date",
+    "language",
+    "hidden-users",
+    "other-users",
+    "fingerprint",
+    "power-buttons",
+    "lock-power-buttons",
+    "screen-off-after",
+    "screen-keyboard",
+    "speech",
+];
+const AUTOLOGIN: [&str; 2] = ["user", "session"];
 const MONITOR: [&str; 3] = ["mode", "scale", "rotation"];
-const KEYBOARD: [&str; 4] = ["layout", "variant", "model", "options"];
+const KEYBOARD: [&str; 5] = ["layout", "variant", "model", "options", "num-lock"];
 
 pub type Changes = Map<String, Json>;
 
@@ -89,7 +104,14 @@ fn group(
 
 fn is_a_keyboard_name(json: &Json) -> bool {
     let fits = |letter: char| letter.is_ascii_alphanumeric() || "_-,:+().".contains(letter);
-    json.is_null() || json.as_str().is_some_and(|name| name.chars().all(fits))
+    json.is_null() || json.is_boolean() || json.as_str().is_some_and(|name| name.chars().all(fits))
+}
+
+fn is_a_name(json: &Json) -> bool {
+    json.is_null()
+        || json
+            .as_str()
+            .is_some_and(|name| crate::users::User::typed(name).is_some())
 }
 
 pub fn change(old: &str, changes: &Changes) -> Result<String, String> {
@@ -103,6 +125,12 @@ pub fn change(old: &str, changes: &Changes) -> Result<String, String> {
                     return Err("this is not the name of a keyboard layout".into());
                 }
                 group(document.as_table_mut(), &["keyboard"], parts, &KEYBOARD)?;
+            }
+            ("autologin", Json::Object(parts)) => {
+                if !parts.values().all(is_a_name) {
+                    return Err("this is not the name of a user or a session".into());
+                }
+                group(document.as_table_mut(), &["autologin"], parts, &AUTOLOGIN)?;
             }
             ("monitors", Json::Object(monitors)) => {
                 for (monitor, parts) in monitors {
@@ -260,6 +288,15 @@ mod tests {
             json!({"clock": 5}),
             json!({"hidden-users": "sam"}),
             json!({"hidden-users": {"a": 1}}),
+            json!({"x11-session-folders": ["/tmp"]}),
+            json!({"autologin": {"user": "../sam"}}),
+            json!({"autologin": {"user": true}}),
+            json!({"autologin": {"password": "a"}}),
+            json!({"autologin": "sam"}),
+            json!({"power-buttons": ["explode"]}),
+            json!({"screen-off-after": -1}),
+            json!({"screen-keyboard": "big"}),
+            json!({"keyboard": {"layout": true}}),
         ] {
             assert!(changed("", wrong.clone()).is_err(), "{wrong}");
         }

@@ -2,10 +2,12 @@ use crate::graphics::{Graphics, Spot};
 use crate::greeter::{Ended, Greeter, Heard};
 use crate::input::Cursor;
 use crate::layout;
+use crate::rest::Rest;
 use crate::text;
 use calloop::signals::{Signal, Signals};
-use smithay::input::keyboard::{KeyboardHandle, XkbConfig};
+use smithay::input::keyboard::{KeyboardHandle, Keycode, Layout, XkbConfig};
 use smithay::input::pointer::PointerHandle;
+use smithay::input::touch::TouchHandle;
 use smithay::input::{Seat, SeatState};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -33,6 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use zestlogin::arrangement::Arrangement;
 use zestlogin::config::{Config, Keyboard};
+use zestlogin::screens::{Told, Wish};
 use zestlogin::shell;
 
 const REPEAT_DELAY: i32 = 600;
@@ -91,12 +94,16 @@ pub struct State {
     pub arrangement: Arrangement,
     pub protocols: Protocols,
     pub keyboard: KeyboardHandle<State>,
+    pub layout: usize,
+    pub swallowed: Option<Keycode>,
     pub pointer: PointerHandle<State>,
+    pub touch: TouchHandle<State>,
     pub keyboards: Vec<InputDevice>,
     pub cursor: Cursor,
     pub graphics: Graphics,
     pub panes: Vec<Pane>,
     pub greeter: Greeter,
+    pub rest: Rest,
     pub ended: Option<Ended>,
 }
 
@@ -111,27 +118,36 @@ fn add_keyboard(
         variant: &wanted.variant,
         options: wanted.options.clone(),
     };
-    seat.add_keyboard(config, REPEAT_DELAY, REPEAT_RATE)
+    let keyboard = seat
+        .add_keyboard(config, REPEAT_DELAY, REPEAT_RATE)
         .or_else(|error| {
             eprintln!("zestlogin: the keyboard layout of the configuration: {error}");
             seat.add_keyboard(XkbConfig::default(), REPEAT_DELAY, REPEAT_RATE)
         })
-        .map_err(|error| format!("the keyboard layout: {error}"))
+        .map_err(|error| format!("the keyboard layout: {error}"))?;
+    if let Some(num_lock) = wanted.num_lock {
+        let mut modifiers = keyboard.modifier_state();
+        modifiers.num_lock = num_lock;
+        keyboard.set_modifier_state(modifiers);
+    }
+    Ok(keyboard)
 }
 
 impl State {
     pub fn new(
         events: &EventLoop<'static, Self>,
         display: Display<Self>,
-        config: Config,
+        mut config: Config,
         command: Vec<OsString>,
     ) -> Result<Self, String> {
+        config.keyboard = config.keyboard.or_of_the_system();
         let handle = events.handle();
         let server = display.handle();
         let mut seats = SeatState::new();
         let mut seat: Seat<Self> = seats.new_wl_seat(&server, "seat0");
         let keyboard = add_keyboard(&mut seat, &config.keyboard)?;
         let pointer = seat.add_pointer();
+        let touch = seat.add_touch();
         let protocols = Protocols {
             compositor: CompositorState::new::<Self>(&server),
             shell: XdgShellState::new::<Self>(&server),
@@ -144,6 +160,7 @@ impl State {
             _scale: FractionalScaleManagerState::new::<Self>(&server),
         };
         let (graphics, session) = Graphics::new()?;
+        let rest = Rest::new(config.screen_off_after);
         let mut state = Self {
             handle: handle.clone(),
             display: server,
@@ -152,12 +169,16 @@ impl State {
             arrangement: Arrangement::load(&shell::monitors_file(Path::new(shell::STATE))),
             protocols,
             keyboard,
+            layout: 0,
+            swallowed: None,
             pointer,
+            touch,
             keyboards: Vec::new(),
             cursor: Cursor::default(),
             graphics,
             panes: Vec::new(),
             greeter: Greeter::new(command),
+            rest,
             ended: None,
         };
         let signals = Signals::new(&[Signal::SIGTERM, Signal::SIGINT]).map_err(text)?;
@@ -169,6 +190,7 @@ impl State {
         state.start_graphics()?;
         handle
             .insert_source(Timer::from_duration(HEARTBEAT), |_, (), state| {
+                state.rest_if_nobody_is_there();
                 state.answer_hidden();
                 TimeoutAction::ToDuration(HEARTBEAT)
             })
@@ -178,7 +200,9 @@ impl State {
                 if state.greeter.shown {
                     return TimeoutAction::Drop;
                 }
-                if state.graphics.active && state.greeter.has_started() {
+                let shows =
+                    state.graphics.active && state.graphics.active_since.elapsed() >= PATIENCE;
+                if shows && state.greeter.has_started() {
                     let error = "the login screen shows nothing after 30 seconds";
                     state.ended = Some(Ended::Failed(error.into()));
                 }
@@ -207,7 +231,7 @@ impl State {
             layout::keep_inside(&self.graphics.areas(), self.cursor.at, self.cursor.at);
         let told = self
             .greeter
-            .tell(&mut self.display, &monitors)
+            .tell_monitors(&mut self.display, &monitors)
             .and_then(|link| link.map_or(Ok(()), |link| self.listen(link)));
         if let Err(error) = told {
             self.fail(error);
@@ -221,12 +245,20 @@ impl State {
         let source = Generic::new(link, Interest::READ, Mode::Level);
         self.handle
             .insert_source(source, |_, link, state| {
-                match state.greeter.hear(&mut &**link) {
-                    Heard::Nothing { more: true } => {}
-                    Heard::Nothing { more: false } => return Ok(PostAction::Remove),
-                    Heard::Arranged(arrangement) => state.rearrange(&arrangement),
+                let Heard { wishes, more } = state.greeter.hear(&mut &**link);
+                for wish in wishes {
+                    match wish {
+                        Wish::Arrange(arrangement) => {
+                            state.rearrange(&arrangement.without_repeats());
+                        }
+                        Wish::Layout(at) => state.use_layout(at),
+                    }
                 }
-                Ok(PostAction::Continue)
+                Ok(if more {
+                    PostAction::Continue
+                } else {
+                    PostAction::Remove
+                })
             })
             .map(drop)
             .map_err(text)
@@ -239,6 +271,36 @@ impl State {
             eprintln!("zestlogin: {}: {error}", file.display());
         }
         self.arrange();
+    }
+
+    pub fn tell(&mut self, told: &Told) {
+        if let Err(error) = self.greeter.tell(told) {
+            eprintln!("zestlogin: the login screen does not listen: {error}");
+        }
+    }
+
+    fn use_layout(&mut self, at: usize) {
+        let keyboard = self.keyboard.clone();
+        let Some(layout) = keyboard.with_xkb_state(self, |context| {
+            let xkb = context.xkb().lock().ok()?;
+            xkb.layouts().nth(at)
+        }) else {
+            return;
+        };
+        keyboard.with_xkb_state(self, |mut context| context.set_layout(layout));
+        self.tell_layout();
+    }
+
+    pub fn tell_layout(&mut self) {
+        let keyboard = self.keyboard.clone();
+        let Layout(active) = keyboard.with_xkb_state(self, |context| {
+            let xkb = context.xkb().lock();
+            xkb.map(|xkb| xkb.active_layout()).unwrap_or_default()
+        });
+        let active = active as usize;
+        if std::mem::replace(&mut self.layout, active) != active {
+            self.tell(&Told::Layout(active));
+        }
     }
 
     pub fn focus(&mut self) {
@@ -272,7 +334,7 @@ impl State {
 
     fn answer_hidden(&self) {
         for pane in &self.panes {
-            if !self.graphics.active || pane.spot.is_none() {
+            if !self.graphics.active || self.rest.asleep || pane.spot.is_none() {
                 self.answer(pane.toplevel.wl_surface());
             }
         }

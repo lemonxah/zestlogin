@@ -22,8 +22,8 @@ pub fn ask(prompt: &str) -> io::Result<Zeroizing<Vec<u8>>> {
     let usual = tcgetattr(&tty)?;
     let mut modes = usual.clone();
     modes.local_modes.remove(LocalModes::ECHO);
-    write!(tty, "{prompt}")?;
     tcsetattr(&tty, OptionalActions::Flush, &modes)?;
+    write!(tty, "{prompt}")?;
     let answer = line(&mut tty);
     tcsetattr(&tty, OptionalActions::Now, &usual)?;
     writeln!(tty)?;

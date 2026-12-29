@@ -45,8 +45,11 @@ Recommends:
  libvulkan1,
  mesa-vulkan-drivers,
 Suggests:
+ espeak-ng,
+ libpam-fprintd,
  libpam-gnome-keyring,
  libpam-kwallet5,
+ xserver-xorg-core,
  zestsecrets,
  zestshell,
  zestterm,
@@ -63,9 +66,12 @@ Depends:
  dbus-user-session,
  pinentry-gnome3 | pinentry-qt | pinentry-gtk2 | pinentry-curses | pinentry,
  systemd,
+Recommends:
+ pkexec | policykit-1,
+ polkitd | policykit-1,
 Suggests:
  zestlogin,
 Description: Keyring that is unlocked by logging in
  Programs use it through org.freedesktop.secrets, the interface of libsecret.
  A PAM module unlocks it with the login password when the login service uses it,
- as zestlogin does. Each user enables it with systemctl --user.
+ as zestlogin does. It is started for every user who logs in.

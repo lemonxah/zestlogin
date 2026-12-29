@@ -1,14 +1,18 @@
 use crate::config::Config;
+use crate::ended::{self, ENDED, Report};
+use crate::memory::Memory;
+use crate::place::Place;
 use crate::protocol::{News, Request, receive, send};
-use crate::service::{self, CONFIG, GO, READY, SOCKET};
+use crate::service::{self, BACK, CONFIG, GO, GUEST, READY, SOCKET};
 use crate::sessions::{self, Kind, Session};
-use crate::{kwallet, shell, tty};
+use crate::{control, fingers, kwallet, shell, tty};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Gid, Pid, Uid, User, chdir, initgroups, setgid, setsid, setuid};
 use pam_client2::{Context, ConversationHandler, ErrorCode, Flag};
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::mm::{MlockAllFlags, mlockall};
 use rustix::process::{DumpableBehavior, ioctl_tiocsctty, set_dumpable_behavior};
-use rustix::stdio::{dup2_stdin, dup2_stdout, stderr, stdin, stdout};
+use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout, stderr, stdin, stdout};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
@@ -16,9 +20,11 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::runtime::{Builder, Runtime};
@@ -27,7 +33,9 @@ use tokio::signal::unix::{Signal as Signals, SignalKind, signal};
 const PERSON: &str = "zestlogin";
 const WITH_KWALLET: &str = "zestlogin-kwallet";
 const SCREEN: &str = "zestlogin-greeter";
+const AUTOMATIC: &str = "zestlogin-autologin";
 pub(crate) const LOCK: &str = "zestlogin-lock";
+const JOURNAL: &str = "/run/systemd/journal/stdout";
 const PROGRAMS: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin";
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -37,10 +45,17 @@ pub enum Role {
     Text,
     Login,
     Unlock,
+    Automatic,
 }
 
 impl Role {
-    pub const ALL: [Self; 4] = [Self::Graphical, Self::Text, Self::Login, Self::Unlock];
+    pub const ALL: [Self; 5] = [
+        Self::Graphical,
+        Self::Text,
+        Self::Login,
+        Self::Unlock,
+        Self::Automatic,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -48,8 +63,16 @@ impl Role {
             Self::Text => "text",
             Self::Login => "login",
             Self::Unlock => "unlock",
+            Self::Automatic => "automatic",
         }
     }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Terminal,
+    Service,
+    Journal,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -61,7 +84,8 @@ struct Program {
     path: PathBuf,
     name: String,
     arguments: Vec<String>,
-    logged: bool,
+    terminal: Option<String>,
+    output: Output,
 }
 
 struct Plan {
@@ -69,14 +93,15 @@ struct Plan {
     name: String,
     arguments: Vec<String>,
     environment: Vec<String>,
-    logged: bool,
+    output: Output,
     end: Signal,
+    title: String,
+    is_desktop: bool,
 }
 
 struct Relay {
     stream: UnixStream,
     told: Cell<bool>,
-    ends_alone: bool,
 }
 
 impl Relay {
@@ -93,7 +118,7 @@ impl Relay {
             Ok(Request::Answer { text }) => {
                 CString::new(text.as_bytes()).map_err(|_| ErrorCode::CONV_ERR)
             }
-            Err(_) if self.ends_alone => std::process::exit(0),
+            Err(_) => std::process::exit(0),
             _ => Err(ErrorCode::CONV_ERR),
         }
     }
@@ -139,7 +164,7 @@ fn text(error: impl ToString) -> String {
     error.to_string()
 }
 
-pub fn run(role: Role, file: &Path) -> Result<(), String> {
+pub fn run(role: Role, place: &Place, file: &Path) -> Result<(), String> {
     set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(text)?;
     if role == Role::Unlock {
         return unlock(stdin().try_clone_to_owned().map_err(text)?.into());
@@ -151,8 +176,9 @@ pub fn run(role: Role, file: &Path) -> Result<(), String> {
     dup2_stdin(nothing().map_err(text)?).map_err(text)?;
     dup2_stdout(nothing().map_err(text)?).map_err(text)?;
     match role {
-        Role::Login => login(stream.into(), link.into(), file),
-        _ => screen(role, link.into(), file),
+        Role::Login => login(stream.into(), link.into(), place, file),
+        Role::Automatic => log_in_alone(link.into(), place, file),
+        _ => screen(role, link.into(), place, file),
     }
 }
 
@@ -162,7 +188,7 @@ fn account(name: &str) -> Result<User, String> {
         .ok_or_else(|| format!("the user {name} does not exist"))
 }
 
-fn screen(role: Role, link: UnixStream, file: &Path) -> Result<(), String> {
+fn screen(role: Role, link: UnixStream, place: &Place, file: &Path) -> Result<(), String> {
     let account = account(service::USER)?;
     let (path, name, arguments, kind) = if role == Role::Text {
         (
@@ -177,23 +203,34 @@ fn screen(role: Role, link: UnixStream, file: &Path) -> Result<(), String> {
         let arguments = vec![login, "greet".to_owned()];
         (compositor, "zestlogin-compositor", arguments, "wayland")
     };
+    let mut environment = vec![
+        format!("XDG_SESSION_TYPE={kind}"),
+        "XDG_SESSION_CLASS=greeter".to_owned(),
+        format!("XDG_CACHE_HOME={}/cache", shell::STATE),
+        format!("{SOCKET}={}", place.socket().display()),
+        format!("{CONFIG}={}", file.display()),
+    ];
+    for name in [ENDED, GUEST] {
+        environment.extend(std::env::var(name).map(|value| format!("{name}={value}")));
+    }
     let plan = Plan {
         path,
         name: name.to_owned(),
         arguments,
-        environment: vec![
-            format!("XDG_SESSION_TYPE={kind}"),
-            "XDG_SESSION_CLASS=greeter".to_owned(),
-            format!("XDG_CACHE_HOME={}/cache", shell::STATE),
-            format!("{SOCKET}={}", service::PATH),
-            format!("{CONFIG}={}", file.display()),
-        ],
-        logged: true,
+        environment,
+        output: Output::Service,
         end: Signal::SIGTERM,
+        title: name.to_owned(),
+        is_desktop: false,
     };
     let mut context = Context::new(SCREEN, Some(service::USER), Silent).map_err(text)?;
-    context.set_tty(Some(tty::PATH)).map_err(text)?;
-    hold(&mut context, &account, plan, link)
+    context.set_tty(place.terminal().as_deref()).map_err(text)?;
+    let report = hold(&mut context, &account, plan, place, link)?;
+    if report.was_stopped || report.code == Some(0) {
+        Ok(())
+    } else {
+        Err(format!("the login screen has ended{}", report.cause()))
+    }
 }
 
 fn programs(own: &Path) -> (PathBuf, PathBuf) {
@@ -205,23 +242,55 @@ fn programs(own: &Path) -> (PathBuf, PathBuf) {
     )
 }
 
-fn login(mut stream: UnixStream, mut link: UnixStream, file: &Path) -> Result<(), String> {
-    let Ok(Request::Begin { user }) = receive(&mut stream) else {
-        return Ok(());
+fn leave_with(stream: &UnixStream) -> Result<Arc<AtomicBool>, String> {
+    let stream = stream.try_clone().map_err(text)?;
+    let waits = Arc::new(AtomicBool::new(true));
+    let still_waits = Arc::clone(&waits);
+    std::thread::spawn(move || {
+        let mut wanted = [PollFd::new(&stream, PollFlags::RDHUP)];
+        while poll(&mut wanted, None).is_err() {}
+        if still_waits.load(Ordering::SeqCst) {
+            std::process::exit(0);
+        }
+    });
+    Ok(waits)
+}
+
+fn login(
+    mut stream: UnixStream,
+    link: UnixStream,
+    place: &Place,
+    file: &Path,
+) -> Result<(), String> {
+    let (user, by_finger) = match receive(&mut stream) {
+        Ok(Request::Begin { user }) => (user, false),
+        Ok(Request::Touch { user }) => (user, true),
+        _ => return Ok(()),
     };
+    if by_finger && !fingers::are_read() {
+        return send(&mut stream, &News::Refused { reason: None }).map_err(text);
+    }
+    let waits = by_finger.then(|| leave_with(&stream)).transpose()?;
     let relay = Relay {
         stream: stream.try_clone().map_err(text)?,
         told: Cell::new(false),
-        ends_alone: false,
     };
-    let uses_kwallet = account(&user).is_ok_and(|user| kwallet::is_used(&user));
-    let rules = if uses_kwallet { WITH_KWALLET } else { PERSON };
+    let rules = if by_finger {
+        fingers::RULES
+    } else if account(&user).is_ok_and(|user| kwallet::is_used(&user)) {
+        WITH_KWALLET
+    } else {
+        PERSON
+    };
     let mut context = Context::new(rules, Some(&user), relay).map_err(text)?;
-    context.set_tty(Some(tty::PATH)).map_err(text)?;
+    context.set_tty(place.terminal().as_deref()).map_err(text)?;
     if let Err(error) = check(&mut context) {
         let name = account(&user).map_or_else(|_| "an unknown user".to_owned(), |user| user.name);
-        let _ = send(&mut stream, &refusal(&context, &name, &error));
+        let _ = send(&mut stream, &refusal(&context, &name, &error, by_finger));
         return Ok(());
+    }
+    if let Some(waits) = waits {
+        waits.store(false, Ordering::SeqCst);
     }
     if send(&mut stream, &News::Accepted).is_err() {
         return Ok(());
@@ -229,11 +298,13 @@ fn login(mut stream: UnixStream, mut link: UnixStream, file: &Path) -> Result<()
     let Ok(Request::Start { session }) = receive(&mut stream) else {
         return Ok(());
     };
-    let plan = context
-        .user()
-        .map_err(text)
-        .and_then(|name| account(&name))
-        .and_then(|account| Ok((plan(session.as_deref(), &account, file)?, account)));
+    let account = context.user().map_err(text).and_then(|name| account(&name));
+    if let Ok(account) = &account
+        && let Some(id) = sessions::to_return_to(account.uid.as_raw(), place)
+    {
+        return go_back(&mut context, account, &id, stream, link);
+    }
+    let plan = account.and_then(|account| Ok((plan(session.as_deref(), &account, file)?, account)));
     let (plan, account) = match plan {
         Ok(found) => found,
         Err(error) => {
@@ -242,15 +313,95 @@ fn login(mut stream: UnixStream, mut link: UnixStream, file: &Path) -> Result<()
         }
     };
     send(&mut stream, &News::Started).map_err(text)?;
+    start_when_told(&mut context, &account, plan, place, link)
+}
+
+fn start_when_told<T: ConversationHandler>(
+    context: &mut Context<T>,
+    account: &User,
+    plan: Plan,
+    place: &Place,
+    mut link: UnixStream,
+) -> Result<(), String> {
     link.write_all(&[READY]).map_err(text)?;
     let mut answer = [0];
     if link.read_exact(&mut answer).is_err() || answer != [GO] {
         return Ok(());
     }
-    hold(&mut context, &account, plan, link)
+    let mut last = link.try_clone().map_err(text)?;
+    let (session, is_desktop) = (plan.title.clone(), plan.is_desktop);
+    let held = hold(context, account, plan, place, link);
+    let report = held.clone().unwrap_or_else(|problem| Report {
+        session,
+        is_desktop,
+        problem: Some(problem),
+        ..Report::default()
+    });
+    last.set_nonblocking(false).map_err(text)?;
+    let words = serde_json::to_vec(&report).map_err(text)?;
+    let _ = last.write_all(&words);
+    held.map(drop)
 }
 
-fn refusal(context: &Context<Relay>, name: &str, error: &pam_client2::Error) -> News {
+fn go_back(
+    context: &mut Context<Relay>,
+    account: &User,
+    id: &str,
+    mut stream: UnixStream,
+    mut link: UnixStream,
+) -> Result<(), String> {
+    if let Err(error) = context.reinitialize_credentials(Flag::NONE) {
+        eprintln!("zestlogin: the credentials of {}: {error}", account.name);
+    }
+    if let Err(error) = sessions::activate(id) {
+        let _ = send(&mut stream, &News::Broken(error.clone()));
+        return Err(error);
+    }
+    if let Err(error) = control::open(account.uid) {
+        eprintln!("zestlogin: the lock screen of {}: {error}", account.name);
+    }
+    send(&mut stream, &News::Started).map_err(text)?;
+    link.write_all(&[BACK]).map_err(text)
+}
+
+fn log_in_alone(link: UnixStream, place: &Place, file: &Path) -> Result<(), String> {
+    let config = Config::load(file);
+    let account = account(&config.autologin.user)?;
+    if account.uid.is_root() {
+        return Err("root is not logged in automatically".into());
+    }
+    let session = if config.autologin.session.is_empty() {
+        let memory = Memory::load(&shell::state_file(Path::new(shell::STATE)));
+        memory.sessions.get(&account.name).cloned()
+    } else {
+        Some(config.autologin.session.clone())
+    };
+    let known = known_sessions(&config);
+    let session = known
+        .iter()
+        .find(|known| Some(&known.id) == session.as_ref())
+        .or(known.first())
+        .ok_or("there is no session to start")?;
+    let plan = start(session, &account.shell);
+    let mut context = Context::new(AUTOMATIC, Some(&account.name), Silent).map_err(text)?;
+    context.set_tty(place.terminal().as_deref()).map_err(text)?;
+    context.authenticate(Flag::NONE).map_err(text)?;
+    context.acct_mgmt(Flag::NONE).map_err(text)?;
+    start_when_told(&mut context, &account, plan, place, link)
+}
+
+fn refusal(
+    context: &Context<Relay>,
+    name: &str,
+    error: &pam_client2::Error,
+    by_finger: bool,
+) -> News {
+    if by_finger {
+        let wrong = matches!(error.code(), ErrorCode::AUTH_ERR | ErrorCode::MAXTRIES);
+        return News::Refused {
+            reason: wrong.then(|| error.to_string()),
+        };
+    }
     eprintln!("zestlogin: {name} is refused: {error}");
     let wrong = matches!(
         error.code(),
@@ -263,22 +414,37 @@ fn refusal(context: &Context<Relay>, name: &str, error: &pam_client2::Error) -> 
 }
 
 fn unlock(mut stream: UnixStream) -> Result<(), String> {
-    let Ok(Request::Begin { user }) = receive(&mut stream) else {
-        return Ok(());
+    let (user, by_finger) = match receive(&mut stream) {
+        Ok(Request::Begin { user }) => (user, false),
+        Ok(Request::Touch { user }) => (user, true),
+        _ => return Ok(()),
     };
+    if by_finger && !fingers::are_read() {
+        return send(&mut stream, &News::Refused { reason: None }).map_err(text);
+    }
     let own = User::from_uid(Uid::current())
         .map_err(text)?
         .filter(|own| own.name == user)
         .ok_or("only the user of the session can unlock the screen")?;
+    let waits = by_finger.then(|| leave_with(&stream)).transpose()?;
     let relay = Relay {
         stream: stream.try_clone().map_err(text)?,
         told: Cell::new(false),
-        ends_alone: true,
     };
-    let mut context = Context::new(LOCK, Some(&own.name), relay).map_err(text)?;
+    let rules = if by_finger { fingers::RULES } else { LOCK };
+    let mut context = Context::new(rules, Some(&own.name), relay).map_err(text)?;
     if let Err(error) = context.authenticate(Flag::NONE) {
-        let _ = send(&mut stream, &refusal(&context, &own.name, &error));
+        let _ = send(
+            &mut stream,
+            &refusal(&context, &own.name, &error, by_finger),
+        );
         return Ok(());
+    }
+    if let Some(waits) = waits {
+        waits.store(false, Ordering::SeqCst);
+    }
+    if let Err(error) = context.reinitialize_credentials(Flag::NONE) {
+        eprintln!("zestlogin: the credentials are not renewed: {error}");
     }
     send(&mut stream, &News::Accepted).map_err(text)?;
     if let Ok(Request::Start { .. }) = receive(&mut stream) {
@@ -297,6 +463,11 @@ fn check(context: &mut Context<Relay>) -> pam_client2::Result<()> {
     }
 }
 
+fn known_sessions(config: &Config) -> Vec<Session> {
+    let programs: Vec<PathBuf> = std::env::split_paths(PROGRAMS).collect();
+    sessions::list(&sessions::Folders::of(config), &programs)
+}
+
 fn plan(session: Option<&str>, account: &User, file: &Path) -> Result<Plan, String> {
     let Some(id) = session else {
         let name = account
@@ -308,42 +479,52 @@ fn plan(session: Option<&str>, account: &User, file: &Path) -> Result<Plan, Stri
             name: format!("-{name}"),
             arguments: Vec::new(),
             environment: console(vec!["XDG_SESSION_TYPE=tty".to_owned()]),
-            logged: false,
+            output: Output::Terminal,
             end: Signal::SIGHUP,
+            title: name.into_owned(),
+            is_desktop: false,
         });
     };
-    let config = Config::load(file);
-    let programs: Vec<PathBuf> = std::env::split_paths(PROGRAMS).collect();
-    let session = sessions::list(
-        &config.session_folders,
-        &config.console_session_folders,
-        &programs,
-    )
-    .into_iter()
-    .find(|session| session.id == id)
-    .ok_or_else(|| format!("The session {id} does not exist"))?;
+    let session = known_sessions(&Config::load(file))
+        .into_iter()
+        .find(|session| session.id == id)
+        .ok_or_else(|| format!("The session {id} does not exist"))?;
     Ok(start(&session, &account.shell))
 }
 
 fn start(session: &Session, shell: &Path) -> Plan {
-    let line = format!("exec {}", session.command_for(shell).join(" "));
+    let line = session.line_for(shell);
     let on_console = session.kind == Kind::Console;
     let environment = session.environment();
+    let line = ["-l".to_owned(), "-c".to_owned(), line];
+    let (path, name, arguments) = if session.kind == Kind::X11 {
+        let start = ["x11".to_owned(), "/bin/sh".to_owned()];
+        let arguments = start.into_iter().chain(line).collect();
+        ("/proc/self/exe", "zestlogin", arguments)
+    } else {
+        ("/bin/sh", "sh", line.to_vec())
+    };
     Plan {
-        path: "/bin/sh".into(),
-        name: "sh".into(),
-        arguments: vec!["-l".into(), "-c".into(), line],
+        path: path.into(),
+        name: name.into(),
+        arguments,
         environment: if on_console {
             console(environment)
         } else {
             environment
         },
-        logged: false,
+        output: if on_console {
+            Output::Terminal
+        } else {
+            Output::Journal
+        },
         end: if on_console {
             Signal::SIGHUP
         } else {
             Signal::SIGTERM
         },
+        title: session.name.clone(),
+        is_desktop: !on_console,
     }
 }
 
@@ -356,8 +537,9 @@ fn hold<T: ConversationHandler>(
     context: &mut Context<T>,
     account: &User,
     plan: Plan,
+    place: &Place,
     link: UnixStream,
-) -> Result<(), String> {
+) -> Result<Report, String> {
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -366,7 +548,13 @@ fn hold<T: ConversationHandler>(
         let _inside = runtime.enter();
         signal(SignalKind::terminate()).map_err(text)?
     };
-    let terminal = tty::prepare(account.uid.as_raw()).map_err(|e| format!("{}: {e}", tty::PATH))?;
+    let terminal = place
+        .console
+        .map(|number| {
+            tty::prepare(number, account.uid.as_raw())
+                .map_err(|error| format!("{}: {error}", tty::path(number)))
+        })
+        .transpose()?;
     let name = CString::new(account.name.as_str()).map_err(text)?;
     initgroups(&name, account.gid).map_err(|error| format!("groups: {error}"))?;
     let usual = [
@@ -376,10 +564,10 @@ fn hold<T: ConversationHandler>(
         format!("HOME={}", account.dir.display()),
         format!("SHELL={}", account.shell.display()),
         "XDG_SESSION_CLASS=user".to_owned(),
-        "XDG_SEAT=seat0".to_owned(),
-        format!("XDG_VTNR={}", tty::NUMBER),
     ];
-    for pair in usual.iter().chain(&plan.environment) {
+    let console = place.terminal();
+    let seat = place.environment();
+    for pair in usual.iter().chain(&seat).chain(&plan.environment) {
         context.putenv(pair).map_err(text)?;
     }
     let session = context
@@ -401,35 +589,47 @@ fn hold<T: ConversationHandler>(
         path: plan.path,
         name: plan.name,
         arguments: plan.arguments,
-        logged: plan.logged,
+        terminal: console,
+        output: plan.output,
     };
-    let done = watch(&runtime, &program, terminal, link, stop, plan.end);
+    let status = watch(&runtime, &program, terminal, link, stop, plan.end);
     kwallet::end_waiting();
     if let Err(error) = session.close(Flag::NONE) {
         eprintln!("zestlogin: the session does not close: {error}");
     }
-    done.map_err(|error| format!("{}: {error}", program.path.display()))
+    let status = status.map_err(|error| format!("{}: {error}", program.path.display()))?;
+    Ok(Report {
+        session: plan.title,
+        is_desktop: plan.is_desktop,
+        was_stopped: status.is_none(),
+        code: status.and_then(|status| status.code()),
+        signal: status.and_then(|status| status.signal()),
+        problem: None,
+    })
 }
 
 fn watch(
     runtime: &Runtime,
     program: &Program,
-    terminal: File,
+    terminal: Option<File>,
     link: UnixStream,
     mut stop: Signals,
     end: Signal,
-) -> io::Result<()> {
+) -> io::Result<Option<ExitStatus>> {
     runtime.block_on(async {
         link.set_nonblocking(true)?;
         let mut link = tokio::net::UnixStream::from_std(link)?;
         let (theirs, mut ours) = io::pipe()?;
         let mut command = tokio::process::Command::new("/proc/self/exe");
         command.arg0("zestlogin").arg("child").env_clear();
-        command.stdin(theirs).stdout(terminal.try_clone()?);
-        command.stderr(if program.logged {
-            Stdio::inherit()
-        } else {
-            terminal.into()
+        command.stdin(theirs);
+        let (output, errors) = match terminal {
+            Some(terminal) => (terminal.try_clone()?.into(), terminal.into()),
+            None => (Stdio::null(), Stdio::inherit()),
+        };
+        command.stdout(output).stderr(match program.output {
+            Output::Service => Stdio::inherit(),
+            Output::Terminal | Output::Journal => errors,
         });
         let mut child = command.spawn()?;
         drop(command);
@@ -437,8 +637,9 @@ fn watch(
         drop(ours);
         tokio::select! {
             status = child.wait() => {
-                eprintln!("zestlogin: {} has ended: {}", program.name, status?);
-                return Ok(());
+                let status = status?;
+                eprintln!("zestlogin: {} has ended: {status}", program.name);
+                return Ok(Some(status));
             }
             _ = link.read_u8() => {}
             _ = stop.recv() => {}
@@ -449,8 +650,14 @@ fn watch(
         if tokio::time::timeout(PATIENCE, child.wait()).await.is_err() {
             child.kill().await?;
         }
-        Ok(())
+        Ok(None)
     })
+}
+
+fn journal() -> io::Result<UnixStream> {
+    let mut stream = UnixStream::connect(JOURNAL)?;
+    stream.write_all(format!("{}\n\n6\n0\n0\n0\n0\n", ended::JOURNAL).as_bytes())?;
+    Ok(stream)
 }
 
 pub fn child() -> Result<(), String> {
@@ -459,12 +666,23 @@ pub fn child() -> Result<(), String> {
     let program: Program = serde_json::from_slice(&words).map_err(text)?;
     setsid().map_err(|error| format!("setsid: {error}"))?;
     dup2_stdin(stdout()).map_err(text)?;
-    ioctl_tiocsctty(stdin()).map_err(|error| format!("{}: {error}", tty::PATH))?;
-    if program.logged {
+    if let Some(terminal) = &program.terminal {
+        ioctl_tiocsctty(stdin()).map_err(|error| format!("{terminal}: {error}"))?;
+    }
+    if program.output == Output::Service {
         dup2_stdout(stderr().as_fd()).map_err(text)?;
     }
     setgid(Gid::from_raw(program.group)).map_err(|error| format!("setgid: {error}"))?;
     setuid(Uid::from_raw(program.user)).map_err(|error| format!("setuid: {error}"))?;
+    if program.output == Output::Journal {
+        match journal() {
+            Ok(journal) => {
+                dup2_stdout(&journal).map_err(text)?;
+                dup2_stderr(&journal).map_err(text)?;
+            }
+            Err(error) => eprintln!("zestlogin: {JOURNAL}: {error}"),
+        }
+    }
     if let Err(error) = chdir(&program.home) {
         eprintln!("zestlogin: {}: {error}", program.home.display());
         chdir("/").map_err(text)?;

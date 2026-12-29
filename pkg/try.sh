@@ -60,10 +60,12 @@ assert pam.pam_start(rules.encode(), b"tester", ctypes.byref(conversation), ctyp
 sys.exit(pam.pam_authenticate(handle, 0) or pam.pam_acct_mgmt(handle, 0))
 PY
         command -v python3 >/dev/null || apt-get install -y -qq python3 >/dev/null 2>&1 || dnf install -y -q python3 >/dev/null
-        for rules in zestlogin zestlogin-lock; do
+        for rules in zestlogin zestlogin-kwallet zestlogin-lock; do
             python3 -I /tmp/password.py "$rules" orange
             fails python3 -I /tmp/password.py "$rules" lemon
         done
+        python3 -I /tmp/password.py zestlogin-autologin none
+        fails python3 -I /tmp/password.py zestlogin-fingerprint orange
         echo "OK $1 on $IMAGE"
     }
     . /etc/os-release

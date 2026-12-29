@@ -1,4 +1,5 @@
 use crate::layout::Fit;
+use crate::power::Power;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -121,6 +122,35 @@ pub struct Keyboard {
     pub variant: String,
     pub model: String,
     pub options: Option<String>,
+    pub num_lock: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Autologin {
+    pub user: String,
+    pub session: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScreenKeyboard {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl ScreenKeyboard {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Always, Self::Never];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -136,8 +166,18 @@ pub struct Config {
     pub font: Option<String>,
     pub clock: String,
     pub date: String,
+    pub language: String,
     pub hidden_users: Vec<String>,
+    pub other_users: bool,
+    pub autologin: Autologin,
+    pub fingerprint: bool,
+    pub power_buttons: Vec<Power>,
+    pub lock_power_buttons: Vec<Power>,
+    pub screen_off_after: u32,
+    pub screen_keyboard: ScreenKeyboard,
+    pub speech: bool,
     pub session_folders: Vec<PathBuf>,
+    pub x11_session_folders: Vec<PathBuf>,
     pub console_session_folders: Vec<PathBuf>,
 }
 
@@ -154,10 +194,23 @@ impl Default for Config {
             font: None,
             clock: "%H:%M".into(),
             date: "%A, %-d %B".into(),
+            language: String::new(),
             hidden_users: Vec::new(),
+            other_users: true,
+            autologin: Autologin::default(),
+            fingerprint: true,
+            power_buttons: Power::ALL.into(),
+            lock_power_buttons: Power::ALL.into(),
+            screen_off_after: 300,
+            screen_keyboard: ScreenKeyboard::Auto,
+            speech: false,
             session_folders: vec![
                 "/usr/local/share/wayland-sessions".into(),
                 "/usr/share/wayland-sessions".into(),
+            ],
+            x11_session_folders: vec![
+                "/usr/local/share/xsessions".into(),
+                "/usr/share/xsessions".into(),
             ],
             console_session_folders: vec![
                 "/etc/zestlogin/console-sessions".into(),
@@ -272,6 +325,31 @@ layout = \"de\"
         assert_eq!((config.effects.amount, config.effects.wind), (4.0, 1.0));
         let error = Config::parse("[effects]\nfalling = \"frogs\"\n").unwrap_err();
         assert!(error.contains("frogs"), "{error}");
+    }
+
+    #[test]
+    fn the_ways_to_log_in_are_read() {
+        let config = Config::parse(
+            "power-buttons = [\"suspend\"]
+lock-power-buttons = []
+screen-off-after = 0
+screen-keyboard = \"always\"
+other-users = false
+[autologin]
+user = \"sam\"
+[keyboard]
+num-lock = true
+",
+        )
+        .unwrap();
+        assert_eq!(config.power_buttons, [Power::Suspend]);
+        assert!(config.lock_power_buttons.is_empty() && !config.other_users);
+        assert_eq!(config.screen_off_after, 0);
+        assert_eq!(config.screen_keyboard, ScreenKeyboard::Always);
+        assert_eq!(config.autologin.user, "sam");
+        assert_eq!(config.keyboard.num_lock, Some(true));
+        let error = Config::parse("power-buttons = [\"explode\"]\n").unwrap_err();
+        assert!(error.contains("explode"), "{error}");
     }
 
     #[test]

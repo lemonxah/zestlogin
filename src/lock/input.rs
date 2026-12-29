@@ -1,23 +1,28 @@
 use super::Lock;
+use crate::app::Message;
+use crate::keyboard::layouts_of;
 use iced::keyboard::key::{Code, Named, NativeCode, Physical};
 use iced::keyboard::{self, Key, Location};
 use iced::mouse::{self, Button, Cursor, Interaction, ScrollDelta};
 use iced::window::Id;
-use iced::{Event, Point};
+use iced::{Event, Point, touch};
 use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard;
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::WlPointer;
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
+use smithay_client_toolkit::reexports::client::protocol::wl_touch::WlTouch;
 use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
 use smithay_client_toolkit::seat::keyboard::{
-    KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers,
+    KeyEvent, KeyboardHandler, Keymap, Keysym, Modifiers, RawModifiers,
 };
 use smithay_client_toolkit::seat::pointer::{
     AxisScroll, BTN_BACK, BTN_EXTRA, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE,
     CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
 };
+use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use std::collections::BTreeMap;
 
 const XKB_OFFSET: u32 = 8;
 const KEY_A: u32 = 30;
@@ -27,6 +32,8 @@ pub struct Input {
     handle: LoopHandle<'static, Lock>,
     keyboard: Option<(WlSeat, WlKeyboard)>,
     pointer: Option<(WlSeat, ThemedPointer)>,
+    touch: Option<(WlSeat, WlTouch)>,
+    fingers: BTreeMap<i32, (Id, Point)>,
     modifiers: keyboard::Modifiers,
     at: Option<(Id, Point)>,
     icon: Option<Interaction>,
@@ -38,6 +45,8 @@ impl Input {
             handle,
             keyboard: None,
             pointer: None,
+            touch: None,
+            fingers: BTreeMap::new(),
             modifiers: keyboard::Modifiers::empty(),
             at: None,
             icon: None,
@@ -53,6 +62,7 @@ impl Input {
 
     pub fn keep(&mut self, is_there: impl Fn(Id) -> bool) {
         self.at = self.at.filter(|(id, _)| is_there(*id));
+        self.fingers.retain(|_, (id, _)| is_there(*id));
     }
 
     pub fn point_at(&mut self, connection: &Connection, id: Id, interaction: Interaction) {
@@ -168,6 +178,10 @@ fn released(event: &KeyEvent, modifiers: keyboard::Modifiers) -> Event {
     })
 }
 
+fn name(finger: i32) -> touch::Finger {
+    touch::Finger(u64::from(finger.cast_unsigned()))
+}
+
 fn button(code: u32) -> Button {
     match code {
         BTN_LEFT => Button::Left,
@@ -251,6 +265,17 @@ impl KeyboardHandler for Lock {
         self.type_in(pressed(event, self.input.modifiers, true));
     }
 
+    fn update_keymap(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        keymap: Keymap<'_>,
+    ) {
+        let layouts = layouts_of(keymap.as_string());
+        self.messages.push(Message::Layouts(layouts));
+    }
+
     fn release_key(
         &mut self,
         _: &Connection,
@@ -270,8 +295,9 @@ impl KeyboardHandler for Lock {
         _: u32,
         held: Modifiers,
         _: RawModifiers,
-        _: u32,
+        layout: u32,
     ) {
+        self.messages.push(Message::Layout(layout as usize));
         let mut modifiers = keyboard::Modifiers::empty();
         modifiers.set(keyboard::Modifiers::SHIFT, held.shift);
         modifiers.set(keyboard::Modifiers::CTRL, held.ctrl);
@@ -281,6 +307,110 @@ impl KeyboardHandler for Lock {
         self.type_in(Event::Keyboard(keyboard::Event::ModifiersChanged(
             modifiers,
         )));
+    }
+}
+
+impl Lock {
+    fn touch(&mut self, id: Id, event: touch::Event) {
+        self.events.push((id, Event::Touch(event)));
+    }
+}
+
+impl TouchHandler for Lock {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        _: u32,
+        _: u32,
+        surface: WlSurface,
+        finger: i32,
+        (x, y): (f64, f64),
+    ) {
+        let Some(id) = self.at_surface(&surface) else {
+            return;
+        };
+        let position = Point::new(x as f32, y as f32);
+        self.input.fingers.insert(finger, (id, position));
+        self.input.at = Some((id, position));
+        self.touch(
+            id,
+            touch::Event::FingerPressed {
+                id: name(finger),
+                position,
+            },
+        );
+    }
+
+    fn up(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        _: u32,
+        _: u32,
+        finger: i32,
+    ) {
+        if let Some((id, position)) = self.input.fingers.remove(&finger) {
+            self.touch(
+                id,
+                touch::Event::FingerLifted {
+                    id: name(finger),
+                    position,
+                },
+            );
+        }
+    }
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        _: u32,
+        finger: i32,
+        (x, y): (f64, f64),
+    ) {
+        let position = Point::new(x as f32, y as f32);
+        let Some((id, at)) = self.input.fingers.get_mut(&finger) else {
+            return;
+        };
+        *at = position;
+        let id = *id;
+        self.input.at = Some((id, position));
+        self.touch(
+            id,
+            touch::Event::FingerMoved {
+                id: name(finger),
+                position,
+            },
+        );
+    }
+
+    fn shape(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlTouch,
+        _: i32,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, _: i32, _: f64) {}
+
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch) {
+        for (finger, (id, position)) in std::mem::take(&mut self.input.fingers) {
+            self.touch(
+                id,
+                touch::Event::FingerLost {
+                    id: name(finger),
+                    position,
+                },
+            );
+        }
     }
 }
 
@@ -376,6 +506,12 @@ impl SeatHandler for Lock {
                     Err(error) => eprintln!("zestlogin: the pointer does not work: {error}"),
                 }
             }
+            Capability::Touch if self.input.touch.is_none() => {
+                match self.seats.get_touch(queue, &seat) {
+                    Ok(touch) => self.input.touch = Some((seat, touch)),
+                    Err(error) => eprintln!("zestlogin: touch does not work: {error}"),
+                }
+            }
             _ => {}
         }
     }
@@ -399,12 +535,18 @@ impl SeatHandler for Lock {
                 self.input.pointer.take_if(|(owner, _)| *owner == seat);
                 self.input.at = None;
             }
+            Capability::Touch => {
+                if let Some((_, touch)) = self.input.touch.take_if(|(owner, _)| *owner == seat) {
+                    touch.release();
+                }
+                self.input.fingers.clear();
+            }
             _ => {}
         }
     }
 
     fn remove_seat(&mut self, connection: &Connection, queue: &QueueHandle<Self>, seat: WlSeat) {
-        for capability in [Capability::Keyboard, Capability::Pointer] {
+        for capability in [Capability::Keyboard, Capability::Pointer, Capability::Touch] {
             self.remove_capability(connection, queue, seat.clone(), capability);
         }
     }

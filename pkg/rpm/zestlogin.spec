@@ -41,8 +41,11 @@ Recommends:     accountsservice
 Recommends:     bubblewrap
 Recommends:     mesa-vulkan-drivers
 Recommends:     vulkan-loader
+Suggests:       espeak-ng
+Suggests:       fprintd-pam
 Suggests:       gnome-keyring-pam
 Suggests:       pam-kwallet
+Suggests:       xorg-x11-server-Xorg
 Suggests:       zestsecrets
 Suggests:       zestshell
 Suggests:       zestterm
@@ -58,12 +61,13 @@ Requires:       dbus
 Requires:       pam
 Requires:       pinentry
 %{?systemd_requires}
+Recommends:     polkit
 Suggests:       zestlogin
 
 %description -n zestsecrets
 Programs use it through org.freedesktop.secrets, the interface of libsecret. A
 PAM module unlocks it with the login password when the login service uses it, as
-zestlogin does. Each user enables it with systemctl --user.
+zestlogin does. It is started for every user who logs in.
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -98,18 +102,14 @@ if [ $1 -eq 0 ]; then
     %selinux_relabel_post -s targeted
 fi
 
-%post -n zestsecrets
-%systemd_user_post zestsecrets.socket zestsecrets.service
-
-%preun -n zestsecrets
-%systemd_user_preun zestsecrets.socket zestsecrets.service
-
 %files
 %license LICENSE
 %{_docdir}/zestlogin
 %{_bindir}/zestlogin
 %{_prefix}/lib/zestlogin
 %{_prefix}/lib/pam.d/zestlogin
+%{_prefix}/lib/pam.d/zestlogin-autologin
+%{_prefix}/lib/pam.d/zestlogin-fingerprint
 %{_prefix}/lib/pam.d/zestlogin-greeter
 %{_prefix}/lib/pam.d/zestlogin-kwallet
 %{_prefix}/lib/pam.d/zestlogin-lock
@@ -129,3 +129,10 @@ fi
 %{_libdir}/security/pam_zestsecrets.so
 %{_userunitdir}/zestsecrets.service
 %{_userunitdir}/zestsecrets.socket
+%{_userunitdir}/default.target.wants/zestsecrets.service
+%{_userunitdir}/sockets.target.wants/zestsecrets.socket
+%{_datadir}/dbus-1/services/org.freedesktop.impl.portal.desktop.zestsecrets.service
+%{_datadir}/dbus-1/services/org.zest.Secrets.service
+%{_datadir}/polkit-1/actions/org.zest.Secrets.policy
+%{_datadir}/xdg-desktop-portal/portals/zestsecrets.portal
+%{_datadir}/zestshell/settings/zestsecrets.toml

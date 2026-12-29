@@ -10,4 +10,4 @@ fi
 pkg/unstage.sh /usr
 pkg/selinux.sh remove
 [ ! -d /run/systemd/system ] || systemctl daemon-reload
-echo "zestlogin and zestsecrets are removed. /etc/zestlogin and /var/lib/zestlogin are kept."
+echo "zestlogin and zestsecrets are removed. /etc/zestlogin, /var/lib/zestlogin and /var/lib/zestsecrets are kept."

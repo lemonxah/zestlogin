@@ -1,2 +1,3 @@
 @include common-auth
+-auth      optional    pam_zestsecrets.so
 @include common-account

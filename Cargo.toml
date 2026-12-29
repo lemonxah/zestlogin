@@ -34,19 +34,20 @@ codegen-units = 4
 strip = true
 
 [dependencies]
-chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "unstable-locales"] }
 iced = { version = "0.14.0", features = ["advanced", "fira-sans", "image-without-codecs", "svg", "tokio"] }
 iced_runtime = "0.14.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 nix = { version = "0.32.0", features = ["fs", "process", "signal", "user"] }
 pam-client2 = { version = "0.5.6", default-features = false }
-rustix = { version = "1.1.7", features = ["fs", "mm", "process", "stdio", "termios"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "mm", "process", "stdio", "termios"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 smithay-client-toolkit = { version = "0.21.1", default-features = false, features = ["calloop", "system", "xkbcommon"] }
 tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
 toml = "1.2.3"
 toml_edit = "0.25.22"
+xkbcommon = { version = "0.8.0", default-features = false }
 zeroize = { version = "1.9.2", features = ["serde"] }
 zeroizing-alloc = "0.1.1"
 zestwall-engine = { git = "https://github.com/lemonxah/zestshell", rev = "90c95acc3c3434dd467884428d657cb31c1bf38a" }

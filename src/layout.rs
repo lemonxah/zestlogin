@@ -11,6 +11,8 @@ pub fn shared_area(area: Rectangle) -> zestwall_engine::Area {
     zestwall_engine::Area::new(area.x, area.y, area.width, area.height)
 }
 
+const BESIDE: f32 = 560.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spot {
     pub area: Rectangle,
@@ -64,6 +66,25 @@ pub fn panel(window: Size) -> Rectangle {
     )
 }
 
+pub fn board(window: Size) -> Rectangle {
+    let panel = panel(window);
+    let margin = panel.x;
+    let left = panel.x + panel.width + margin;
+    let beside = window.width - left - margin;
+    let (x, width, part) = if beside >= BESIDE * unit(window) {
+        (left, beside, 0.45)
+    } else {
+        (margin, window.width - 2.0 * margin, 0.29)
+    };
+    let height = window.height * part;
+    Rectangle {
+        x,
+        y: window.height - margin - height,
+        width: width.max(0.0),
+        height,
+    }
+}
+
 pub fn desk(rows: &[Vec<Size>], space: Size) -> f32 {
     let widest = rows
         .iter()
@@ -108,6 +129,18 @@ mod tests {
             assert!(panel.x + panel.width <= width);
             assert!(panel.y + panel.height <= height);
         }
+    }
+
+    #[test]
+    fn the_keyboard_is_beside_the_panel_or_under_the_field() {
+        for (width, height) in [(3840.0, 2160.0), (1920.0, 1080.0), (1024.0, 600.0)] {
+            let window = Size::new(width, height);
+            let (panel, board) = (panel(window), board(window));
+            assert!(board.x >= panel.x + panel.width);
+            assert!(board.x + board.width <= width && board.y + board.height <= height);
+        }
+        let upright = board(Size::new(1080.0, 1920.0));
+        assert!(upright.y > 0.66 * 1920.0 && upright.width > 900.0);
     }
 
     #[test]

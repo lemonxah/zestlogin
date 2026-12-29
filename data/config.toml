@@ -1,8 +1,17 @@
 background-fit = "auto"
 clock = "%H:%M"
 date = "%A, %-d %B"
+language = ""
 hidden-users = []
+other-users = true
+fingerprint = true
+power-buttons = ["suspend", "restart", "shut-down"]
+lock-power-buttons = ["suspend", "restart", "shut-down"]
+screen-off-after = 300
+screen-keyboard = "auto"
+speech = false
 session-folders = ["/usr/local/share/wayland-sessions", "/usr/share/wayland-sessions"]
+x11-session-folders = ["/usr/local/share/xsessions", "/usr/share/xsessions"]
 console-session-folders = ["/etc/zestlogin/console-sessions", "/usr/share/zestlogin/console-sessions"]
 
 [effects]
@@ -10,3 +19,7 @@ ripples = false
 falling = "none"
 amount = 1.0
 wind = 1.0
+
+[autologin]
+user = ""
+session = ""

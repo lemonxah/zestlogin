@@ -3,6 +3,7 @@ mod greeter;
 mod input;
 mod layout;
 mod protocols;
+mod rest;
 mod state;
 
 use rustix::process::{DumpableBehavior, set_dumpable_behavior};

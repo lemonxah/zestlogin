@@ -1,3 +1,4 @@
+use crate::ended::{Ended, JOURNAL};
 use crate::protocol::{News, Request, receive, send};
 use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
 use std::fs::File;
@@ -25,6 +26,17 @@ fn talk(socket: &Path) -> io::Result<()> {
         tty,
         "The login screen does not start. Its messages: journalctl -t zestlogin\n"
     )?;
+    if let Some(Ended { report, seconds }) = Ended::of_the_environment() {
+        let cause = report.cause();
+        writeln!(
+            tty,
+            "{} ended after {seconds} s{cause}\n{}\n",
+            report.name(),
+            report
+                .problem
+                .unwrap_or_else(|| format!("Its messages: journalctl -t {JOURNAL}"))
+        )?;
+    }
     loop {
         let user = ask(&mut tty, &format!("{} login: ", host.trim()), false)?;
         if user.trim().is_empty() {
@@ -89,7 +101,7 @@ fn line(from: &mut impl Read) -> io::Result<Zeroizing<String>> {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         if next[0] == b'\n' {
-            let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+            let text = std::str::from_utf8(&bytes).unwrap_or_default();
             return Ok(Zeroizing::new(text.to_owned()));
         }
         if bytes.len() < LONGEST {
@@ -108,6 +120,12 @@ mod tests {
         assert_eq!(*line(&mut input).unwrap(), "sam");
         assert_eq!(*line(&mut input).unwrap(), "orange");
         assert!(line(&mut input).is_err());
+    }
+
+    #[test]
+    fn a_line_that_is_cut_inside_a_letter_is_empty() {
+        let long = format!("{}é\n", "a".repeat(LONGEST - 1));
+        assert_eq!(*line(&mut long.as_bytes()).unwrap(), "");
     }
 
     #[test]

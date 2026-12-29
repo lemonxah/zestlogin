@@ -1,0 +1,7 @@
+auth       requisite   pam_nologin.so
+auth       required    pam_env.so
+auth       required    pam_fprintd.so
+auth       optional    pam_permit.so
+account    include     zestlogin
+password   include     zestlogin
+session    include     zestlogin

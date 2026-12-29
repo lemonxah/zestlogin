@@ -5,8 +5,10 @@ mod screen;
 
 use crate::app::Message;
 use crate::config::Config;
+use crate::control::{self, Answer};
 use crate::conversation::Connect;
 use crate::screens::{self, Monitor, Rows};
+use crate::sessions::Folders;
 use crate::shell::{self, Owner, Setup, Shell};
 use crate::worker::{self, Role};
 use crate::{sessions, users};
@@ -51,7 +53,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Sender, channel as gate};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const RULES: [&str; 2] = ["/etc/pam.d", "/usr/lib/pam.d"];
@@ -63,6 +65,7 @@ type Work = Runtime<executor::Default, UnboundedSender<Action<Message>>, Action<
 
 enum Heard {
     Action(Action<Message>),
+    Told(Answer),
     Redraw,
 }
 
@@ -102,7 +105,8 @@ struct Lock {
     notifier: channel::Sender<Heard>,
     rebuilt: Option<Instant>,
     session: SessionLock,
-    closed: Option<Sender<()>>,
+    service: Option<Arc<control::Lock>>,
+    gate: Arc<Gate>,
     events: Vec<(Id, Event)>,
     messages: Vec<Message>,
     operations: Vec<Box<dyn Operation>>,
@@ -110,6 +114,40 @@ struct Lock {
     is_accepted: bool,
     ended: Option<Result<(), String>>,
     report: Option<Child>,
+}
+
+#[derive(Default)]
+struct Gate {
+    is_open: Mutex<bool>,
+    opens: Condvar,
+}
+
+impl Gate {
+    fn open(&self) {
+        *self.is_open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.opens.notify_all();
+    }
+
+    fn wait(&self) {
+        let is_open = self.is_open.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.opens.wait_while(is_open, |is_open| !*is_open));
+    }
+}
+
+fn register(notifier: &channel::Sender<Heard>) -> Option<Arc<control::Lock>> {
+    if !control::can_switch() {
+        return None;
+    }
+    let told = notifier.clone();
+    control::Lock::register(
+        move |answer| {
+            let _ = told.send(Heard::Told(answer));
+        },
+        || eprintln!("zestlogin: the login service has gone. Another user cannot log in now"),
+    )
+    .inspect_err(|error| eprintln!("zestlogin: another user cannot log in: {error}"))
+    .ok()
+    .map(Arc::new)
 }
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -125,7 +163,7 @@ pub fn run(file: &Path) -> Result<(), String> {
             "the screen is not locked, because the password could not be checked: {first} and {second} are missing"
         ));
     }
-    with(Config::load(file), Box::new(check))
+    with(Config::load(file), Arc::new(check))
 }
 
 fn check() -> std::io::Result<UnixStream> {
@@ -159,11 +197,7 @@ fn report(is_locked: bool) -> Option<Child> {
 }
 
 fn owner(config: &Config) -> Result<Owner, String> {
-    let known = sessions::list(
-        &config.session_folders,
-        &config.console_session_folders,
-        &shell::search_path(),
-    );
+    let known = sessions::list(&Folders::of(config), &shell::search_path());
     let read = |name: &str| std::env::var(name).unwrap_or_default();
     Ok(Owner {
         user: users::own()?,
@@ -192,9 +226,10 @@ fn graphics(
 
 pub fn with(config: Config, connect: Connect) -> Result<(), String> {
     let owner = owner(&config)?;
-    let (closed, opened) = gate();
-    let connect: Connect = Box::new(move || {
-        let _ = opened.recv();
+    let gate = Arc::new(Gate::default());
+    let waiting = gate.clone();
+    let connect: Connect = Arc::new(move || {
+        waiting.wait();
         connect()
     });
     let connection = Connection::connect_to_env().map_err(text)?;
@@ -224,15 +259,19 @@ pub fn with(config: Config, connect: Connect) -> Result<(), String> {
     let probe = compositor.create_surface(&queue);
     let handle = Handle::new(&connection, &probe);
     let graphics = graphics(&mut runtime, &notifier, handle)?;
+    let service = register(&notifier);
     let (shell, first) = runtime.enter(|| {
         Shell::new(Setup {
             config,
             connect,
             monitors: Rows::new(),
             changes: None,
-            arranged: None,
+            link: None,
             state: None,
             owner: Some(owner),
+            switch: service.clone(),
+            ended: None,
+            is_guest: false,
             demo: false,
         })
     });
@@ -257,7 +296,8 @@ pub fn with(config: Config, connect: Connect) -> Result<(), String> {
         notifier,
         rebuilt: None,
         session,
-        closed: Some(closed),
+        service,
+        gate,
         events: Vec::new(),
         messages: Vec::new(),
         operations: Vec::new(),
@@ -337,7 +377,9 @@ impl Lock {
                     let _ = answer.send(size);
                 }
             }
-            Heard::Action(Action::Exit) => self.is_accepted = true,
+            Heard::Action(Action::Exit) | Heard::Told(Answer::Open) => self.is_accepted = true,
+            Heard::Told(Answer::Refused(reason)) => self.messages.push(Message::Failed(reason)),
+            Heard::Told(_) => {}
             Heard::Action(_) => {}
         }
     }
@@ -618,8 +660,11 @@ impl Lock {
 
 impl SessionLockHandler for Lock {
     fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
-        self.closed = None;
+        self.gate.open();
         self.report = report(true);
+        if let Some(Err(error)) = self.service.as_ref().map(|service| service.say_locked()) {
+            eprintln!("zestlogin: another user cannot log in: {error}");
+        }
     }
 
     fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, session: SessionLock) {

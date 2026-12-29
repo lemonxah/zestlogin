@@ -1,3 +1,4 @@
+use crate::arrangement::Arrangement;
 use iced::{Point, Rectangle, Size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,22 @@ pub fn monitor_of(title: &str) -> Option<&str> {
 }
 
 pub type Rows = Vec<Vec<Monitor>>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Told {
+    Monitors(Rows),
+    Layout(usize),
+    Asleep(bool),
+    Shown(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Wish {
+    Arrange(Arrangement),
+    Layout(usize),
+}
 
 pub fn main_monitor<'a>(rows: &'a [Vec<Monitor>], wanted: Option<&str>) -> Option<&'a Monitor> {
     let area = |monitor: &Monitor| monitor.width * monitor.height;

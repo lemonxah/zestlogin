@@ -10,8 +10,7 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use zestlogin::arrangement::Arrangement;
-use zestlogin::screens::{self, Rows};
+use zestlogin::screens::{self, Rows, Told, Wish};
 
 const PATIENCE: Duration = Duration::from_secs(2);
 const LONGEST: usize = 64 * 1024;
@@ -22,9 +21,9 @@ pub enum Ended {
     Failed(String),
 }
 
-pub enum Heard {
-    Nothing { more: bool },
-    Arranged(Arrangement),
+pub struct Heard {
+    pub wishes: Vec<Wish>,
+    pub more: bool,
 }
 
 pub struct Greeter {
@@ -56,12 +55,21 @@ impl Greeter {
         self.gone.load(Ordering::Relaxed)
     }
 
-    pub fn tell(
+    pub fn tell(&mut self, told: &Told) -> Result<(), String> {
+        match &mut self.running {
+            Some((_, link)) => link
+                .write_all(screens::write(told).as_bytes())
+                .map_err(text),
+            None => Ok(()),
+        }
+    }
+
+    pub fn tell_monitors(
         &mut self,
         display: &mut DisplayHandle,
         monitors: &Rows,
     ) -> Result<Option<UnixStream>, String> {
-        let list = screens::write(monitors);
+        let list = screens::write(&Told::Monitors(monitors.clone()));
         if list == self.list || (monitors.is_empty() && self.running.is_none()) {
             return Ok(None);
         }
@@ -80,22 +88,28 @@ impl Greeter {
 
     pub fn hear(&mut self, link: &mut &UnixStream) -> Heard {
         let mut part = [0; 4096];
+        let mut wishes = Vec::new();
         match link.read(&mut part) {
-            Ok(0) | Err(_) => return Heard::Nothing { more: false },
+            Ok(0) | Err(_) => {
+                return Heard {
+                    wishes,
+                    more: false,
+                };
+            }
             Ok(length) => self.heard.extend_from_slice(&part[..length]),
         }
         let Some(end) = self.heard.iter().rposition(|byte| *byte == b'\n') else {
-            return Heard::Nothing {
+            return Heard {
+                wishes,
                 more: self.heard.len() < LONGEST,
             };
         };
         let lines: Vec<u8> = self.heard.drain(..=end).collect();
         let mut lines = lines.as_slice();
-        let mut last = None;
-        while let Some(arrangement) = screens::next::<Arrangement>(&mut lines) {
-            last = Some(arrangement.without_repeats());
+        while let Some(wish) = screens::next(&mut lines) {
+            wishes.push(wish);
         }
-        last.map_or(Heard::Nothing { more: true }, Heard::Arranged)
+        Heard { wishes, more: true }
     }
 
     fn start(&self, display: &mut DisplayHandle) -> Result<(Child, UnixStream), String> {

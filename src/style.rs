@@ -146,6 +146,29 @@ pub fn quiet(
     }
 }
 
+pub fn key(palette: &Palette, status: button::Status, radius: f32, marked: bool) -> button::Style {
+    let lit = match status {
+        button::Status::Hovered => 0.08,
+        button::Status::Pressed => 0.22,
+        button::Status::Active | button::Status::Disabled => 0.0,
+    };
+    let base = if marked {
+        mix(palette.raised, palette.accent, 0.4)
+    } else {
+        palette.raised
+    };
+    button::Style {
+        background: Some(mix(base, palette.text, lit).into()),
+        text_color: if status == button::Status::Disabled {
+            palette.muted
+        } else {
+            palette.text
+        },
+        border: border::rounded(radius),
+        ..button::Style::default()
+    }
+}
+
 pub fn monitor(
     palette: &Palette,
     status: button::Status,

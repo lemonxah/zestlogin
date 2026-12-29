@@ -4,7 +4,7 @@ use crate::state::State;
 use crate::text;
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent, KeyState,
-    KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, TouchEvent,
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::session::libseat::LibSeatSessionNotifier;
@@ -13,6 +13,7 @@ use smithay::input::keyboard::{FilterResult, keysyms};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
 };
+use smithay::input::touch::{DownEvent, MotionEvent as TouchMotion, UpEvent};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::input::{DeviceCapability, Libinput};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -22,6 +23,8 @@ use std::time::{Duration, Instant};
 
 const REST: Duration = Duration::from_secs(3);
 const CONSOLES: u32 = 12;
+
+type Under = (WlSurface, Point<f64, Logical>);
 
 pub struct Cursor {
     pub image: CursorImageStatus,
@@ -84,6 +87,15 @@ impl State {
     }
 
     fn input(&mut self, event: InputEvent<LibinputInputBackend>) {
+        let is_a_person = !matches!(
+            event,
+            InputEvent::DeviceAdded { .. }
+                | InputEvent::DeviceRemoved { .. }
+                | InputEvent::Keyboard { .. }
+        );
+        if is_a_person && self.somebody_is_there() {
+            return;
+        }
         match event {
             InputEvent::DeviceAdded { mut device } => {
                 if device.config_tap_finger_count() > 0 {
@@ -128,16 +140,91 @@ impl State {
                 pointer.axis(self, scroll::<LibinputInputBackend>(&event));
                 pointer.frame(self);
             }
+            InputEvent::TouchDown { event } => {
+                let Some((location, under)) = self.touched(&event) else {
+                    return;
+                };
+                let touch = self.touch.clone();
+                let down = DownEvent {
+                    slot: event.slot(),
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: Event::time_msec(&event),
+                };
+                touch.down(self, under, &down);
+            }
+            InputEvent::TouchMotion { event } => {
+                let Some((location, under)) = self.touched(&event) else {
+                    return;
+                };
+                let touch = self.touch.clone();
+                let motion = TouchMotion {
+                    slot: event.slot(),
+                    location,
+                    time: Event::time_msec(&event),
+                };
+                touch.motion(self, under, &motion);
+            }
+            InputEvent::TouchUp { event } => {
+                let touch = self.touch.clone();
+                let up = UpEvent {
+                    slot: event.slot(),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: Event::time_msec(&event),
+                };
+                touch.up(self, &up);
+            }
+            InputEvent::TouchFrame { .. } => {
+                let touch = self.touch.clone();
+                touch.frame(self);
+            }
+            InputEvent::TouchCancel { .. } => {
+                let touch = self.touch.clone();
+                touch.cancel(self);
+            }
             _ => {}
         }
     }
 
+    fn touched<E>(&self, event: &E) -> Option<(Point<f64, Logical>, Option<Under>)>
+    where
+        E: AbsolutePositionEvent<LibinputInputBackend>,
+    {
+        let graphics = &self.graphics;
+        let main = || self.panes.iter().find(|pane| pane.main)?.spot;
+        let named = event.device().output_name().map(str::to_owned);
+        let spot = named
+            .and_then(|name| graphics.named(&name))
+            .or_else(|| graphics.panel())
+            .or_else(main)?;
+        let screen = graphics.screens.get(&spot)?;
+        let transform = screen.output.current_transform();
+        let size = transform.invert().transform_size(screen.area.size);
+        let at = event.position_transformed(size);
+        let at = transform.transform_point_in(at, &size.to_f64()) + screen.area.loc.to_f64();
+        Some((at, self.under(spot)))
+    }
+
+    fn under(&self, spot: Spot) -> Option<Under> {
+        let pane = self.panes.iter().find(|pane| pane.spot == Some(spot))?;
+        let area = self.graphics.screens.get(&spot)?.area;
+        Some((pane.toplevel.wl_surface().clone(), area.loc.to_f64()))
+    }
+
     fn press<E: KeyboardKeyEvent<LibinputInputBackend>>(&mut self, event: &E) {
         let state = event.state();
+        let code = event.key_code();
+        if self.somebody_is_there() && state == KeyState::Pressed {
+            self.swallowed = Some(code);
+        }
+        let is_swallowed = self.swallowed == Some(code);
+        if is_swallowed && state == KeyState::Released {
+            self.swallowed = None;
+        }
         let keyboard = self.keyboard.clone();
         let console = keyboard.input(
             self,
-            event.key_code(),
+            code,
             state,
             SERIAL_COUNTER.next_serial(),
             Event::time_msec(event),
@@ -145,11 +232,13 @@ impl State {
                 let first = keysyms::KEY_XF86Switch_VT_1;
                 match key.modified_sym().raw().checked_sub(first) {
                     Some(number) if number < CONSOLES => FilterResult::Intercept(number + 1),
+                    _ if is_swallowed => FilterResult::Intercept(0),
                     _ => FilterResult::Forward,
                 }
             },
         );
-        if let Some(console) = console
+        self.tell_layout();
+        if let Some(console) = console.filter(|console| *console > 0)
             && state == KeyState::Pressed
             && let Err(error) = self.graphics.session.change_vt(console.cast_signed())
         {
@@ -174,11 +263,7 @@ impl State {
         self.touch_pointer_screen();
         self.cursor.at = layout::keep_inside(&self.graphics.areas(), self.cursor.at, to);
         self.show_pointer();
-        let under = self.pointer_spot().and_then(|spot| {
-            let pane = self.panes.iter().find(|pane| pane.spot == Some(spot))?;
-            let area = self.graphics.screens.get(&spot)?.area;
-            Some((pane.toplevel.wl_surface().clone(), area.loc.to_f64()))
-        });
+        let under = self.pointer_spot().and_then(|spot| self.under(spot));
         let motion = MotionEvent {
             location: self.cursor.at,
             serial: SERIAL_COUNTER.next_serial(),

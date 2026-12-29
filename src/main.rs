@@ -6,13 +6,17 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 use zeroizing_alloc::ZeroAlloc;
 use zestlogin::cli::{self, Command};
 use zestlogin::config::{self, Config};
+use zestlogin::ended::Ended;
+use zestlogin::screens::Told;
+use zestlogin::service::Orders;
 use zestlogin::shell::{self, Setup};
 use zestlogin::stand_in::{StandIn, Step};
-use zestlogin::{configure, lock, look, screens, service, text, worker};
+use zestlogin::{configure, control, lock, look, screens, service, text, worker, x11};
 
 #[global_allocator]
 static MEMORY: ZeroAlloc<System> = ZeroAlloc(System);
@@ -27,8 +31,22 @@ fn main() -> ExitCode {
     };
     let result = match command {
         Command::Print(text) => write!(std::io::stdout(), "{text}").map_err(|e| e.to_string()),
-        Command::Serve { config } => service::serve(&config_file(config)),
-        Command::Worker { role, config } => worker::run(role, &config_file(config)),
+        Command::Serve {
+            config,
+            place,
+            is_guest,
+        } => service::serve(Orders {
+            file: config_file(config),
+            place,
+            is_guest,
+        }),
+        Command::Worker {
+            role,
+            config,
+            place,
+        } => worker::run(role, &place, &config_file(config)),
+        Command::X11(words) => x11::run(&words),
+        Command::Switch => control::switch(),
         Command::Child => worker::child(),
         Command::Greet { config } => greet(&config_file(config)),
         Command::Text => socket().and_then(|socket| text::run(&socket)),
@@ -75,25 +93,30 @@ fn greet(file: &Path) -> Result<(), String> {
     let socket = socket()?;
     let link = std::io::stdin().as_fd().try_clone_to_owned();
     let link = UnixStream::from(link.map_err(|error| error.to_string())?);
-    let arranged = link.try_clone().map_err(|error| error.to_string())?;
+    let back = link.try_clone().map_err(|error| error.to_string())?;
     let mut lists = BufReader::new(link);
-    let monitors = screens::next(&mut lists).ok_or("there is no list of monitors")?;
+    let Some(Told::Monitors(monitors)) = screens::next(&mut lists) else {
+        return Err("there is no list of monitors".into());
+    };
     let (tell, changes) = unbounded();
     std::thread::spawn(move || {
-        while let Some(monitors) = screens::next(&mut lists) {
-            if tell.unbounded_send(monitors).is_err() {
+        while let Some(told) = screens::next(&mut lists) {
+            if tell.unbounded_send(told).is_err() {
                 return;
             }
         }
     });
     shell::run(Setup {
         config: Config::load(file),
-        connect: Box::new(move || UnixStream::connect(&socket)),
+        connect: Arc::new(move || UnixStream::connect(&socket)),
         monitors,
         changes: Some(changes),
-        arranged: Some(arranged),
+        link: Some(back),
         state: Some(shell::state_file(Path::new(shell::STATE))),
         owner: None,
+        switch: None,
+        ended: Ended::of_the_environment(),
+        is_guest: std::env::var_os(service::GUEST).is_some(),
         demo: false,
     })
     .map_err(|error| error.to_string())
@@ -104,12 +127,15 @@ fn demo(file: &Path) -> Result<(), String> {
     stand_in.delay = Duration::from_millis(900);
     shell::run(Setup {
         config: Config::load(file),
-        connect: Box::new(move || stand_in.connect()),
+        connect: Arc::new(move || stand_in.connect()),
         monitors: Vec::new(),
         changes: None,
-        arranged: None,
+        link: None,
         state: None,
         owner: None,
+        switch: None,
+        ended: None,
+        is_guest: false,
         demo: true,
     })
     .map_err(|error| error.to_string())

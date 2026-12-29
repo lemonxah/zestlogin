@@ -9,10 +9,10 @@ use std::thread;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Order {
     pub turn: u64,
-    pub request: Request,
+    pub request: Option<Request>,
 }
 
-pub type Connect = Box<dyn Fn() -> io::Result<UnixStream> + Send>;
+pub type Connect = Arc<dyn Fn() -> io::Result<UnixStream> + Send + Sync>;
 pub type Tell = Arc<dyn Fn(u64, News) + Send + Sync>;
 
 pub fn spawn(connect: Connect, tell: Tell) -> Sender<Order> {
@@ -21,7 +21,12 @@ pub fn spawn(connect: Connect, tell: Tell) -> Sender<Order> {
         let mut stream = None;
         let mut current = 0;
         while let Ok(Order { turn, request }) = orders.recv() {
-            if matches!(request, Request::Begin { .. }) {
+            let Some(request) = request else {
+                hang_up(stream.take());
+                current = turn;
+                continue;
+            };
+            if begins(&request) {
                 hang_up(stream.take());
                 current = turn;
             } else if turn != current {
@@ -35,6 +40,10 @@ pub fn spawn(connect: Connect, tell: Tell) -> Sender<Order> {
         hang_up(stream);
     });
     sender
+}
+
+fn begins(request: &Request) -> bool {
+    matches!(request, Request::Begin { .. } | Request::Touch { .. })
 }
 
 fn broken(error: &io::Error) -> News {
@@ -54,7 +63,7 @@ fn pass_on(
     turn: u64,
     request: &Request,
 ) -> io::Result<()> {
-    if stream.is_none() && matches!(request, Request::Begin { .. }) {
+    if stream.is_none() && begins(request) {
         let new = connect()?;
         let listener = new.try_clone()?;
         let tell = tell.clone();

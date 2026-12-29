@@ -1,5 +1,6 @@
 use crate::layout::Fit;
 use crate::look::{self, Publish};
+use crate::place::{self, Place};
 use crate::worker::Role;
 use std::path::PathBuf;
 use zestwall_engine::{Falling, Settings as Effects};
@@ -15,21 +16,30 @@ Commands:
            Nothing is started.
   lock     Lock the screen of the running session with the login screen. Ends
            when the password of your user is typed
+  switch   Lock the running session and show a login screen for another user.
+           A user who is already logged in gets the running session back
   look     Set the background, colours and picture of your user.
 
 Commands that serve starts:
   worker   Hold one PAM session: graphical, text or login.
+           With automatic, log in the user of [autologin].
            With unlock, check the password for the lock screen
   child    Give up root and start a program
   greet    Show the login screen. The compositor starts it and writes the
            monitors to its standard input
   text     Ask for the user and the password on the console
+  x11      Start the X server and run the given program in it
 
 Command that the settings app starts through pkexec:
   configure Read changes for everyone as JSON from the standard input, as root
 
 Options of serve, worker, greet, demo and lock:
   --config <file>      Read this file, not /etc/zestlogin/config.toml
+
+Options of serve and worker, which serve sets for its other login screens:
+  --console <number>   Use this console of the first seat, not 1
+  --seat <name>        Use this seat, not seat0
+  --guest              End when the user goes back. Only for serve
 
 Options of look:
   --background <file>  Picture (JPEG, PNG, WebP), GIF or video for all monitors.
@@ -61,13 +71,29 @@ Options of look:
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Print(String),
-    Serve { config: Option<PathBuf> },
-    Worker { role: Role, config: Option<PathBuf> },
+    Serve {
+        config: Option<PathBuf>,
+        place: Place,
+        is_guest: bool,
+    },
+    Worker {
+        role: Role,
+        config: Option<PathBuf>,
+        place: Place,
+    },
+    X11(Vec<String>),
+    Switch,
     Child,
-    Greet { config: Option<PathBuf> },
+    Greet {
+        config: Option<PathBuf>,
+    },
     Text,
-    Demo { config: Option<PathBuf> },
-    Lock { config: Option<PathBuf> },
+    Demo {
+        config: Option<PathBuf>,
+    },
+    Lock {
+        config: Option<PathBuf>,
+    },
     Look(Publish),
     ClearLook,
     Configure,
@@ -84,7 +110,15 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Str
                 env!("CARGO_PKG_VERSION")
             )));
         }
-        "serve" | "worker" | "child" | "greet" | "text" | "demo" | "lock" | "look"
+        "x11" => {
+            let words: Vec<_> = arguments.collect();
+            return if words.is_empty() {
+                Err("x11 needs a program".into())
+            } else {
+                Ok(Command::X11(words))
+            };
+        }
+        "serve" | "worker" | "child" | "greet" | "text" | "demo" | "lock" | "look" | "switch"
         | "configure" => {}
         other => return Err(format!("{other} is not a command")),
     }
@@ -97,12 +131,33 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Str
             .ok_or_else(|| format!("{name} is not a role of worker"))?;
     }
     let mut config = None;
+    let mut chosen = Place::default();
+    let mut is_guest = false;
     let mut publish = Publish::default();
     let mut clear = false;
     let mut fit = None;
     while let Some(option) = arguments.next() {
         let place = match (command.as_str(), option.as_str()) {
             (_, "-h" | "--help") => return Ok(Command::Print(HELP.into())),
+            ("serve", "--guest") => {
+                is_guest = true;
+                continue;
+            }
+            ("serve" | "worker", "--console") => {
+                let number = arguments.next().ok_or("--console needs a number")?;
+                let number = place::read_console(&number)
+                    .ok_or_else(|| format!("{number} is not the number of a console"))?;
+                chosen = Place::console(number);
+                continue;
+            }
+            ("serve" | "worker", "--seat") => {
+                let name = arguments.next().ok_or("--seat needs a name")?;
+                if !place::is_a_seat(&name) {
+                    return Err(format!("{name} is not the name of a seat"));
+                }
+                chosen = Place::seat(&name);
+                continue;
+            }
             ("look", "--clear") => {
                 clear = true;
                 continue;
@@ -177,8 +232,17 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Str
     }
     publish.fit = fit.unwrap_or_default();
     match command.as_str() {
-        "serve" => Ok(Command::Serve { config }),
-        "worker" => Ok(Command::Worker { role, config }),
+        "serve" => Ok(Command::Serve {
+            config,
+            place: chosen,
+            is_guest,
+        }),
+        "worker" => Ok(Command::Worker {
+            role,
+            config,
+            place: chosen,
+        }),
+        "switch" => Ok(Command::Switch),
         "child" => Ok(Command::Child),
         "greet" => Ok(Command::Greet { config }),
         "text" => Ok(Command::Text),
@@ -209,12 +273,45 @@ mod tests {
 
     #[test]
     fn commands_are_read() {
-        assert_eq!(read("serve"), Ok(Command::Serve { config: None }));
+        assert_eq!(
+            read("serve"),
+            Ok(Command::Serve {
+                config: None,
+                place: Place::default(),
+                is_guest: false
+            })
+        );
+        assert_eq!(
+            read("serve --console 8 --guest"),
+            Ok(Command::Serve {
+                config: None,
+                place: Place::console(8),
+                is_guest: true
+            })
+        );
+        assert_eq!(
+            read("worker login --seat seat1"),
+            Ok(Command::Worker {
+                role: Role::Login,
+                config: None,
+                place: Place::seat("seat1")
+            })
+        );
+        assert_eq!(read("switch"), Ok(Command::Switch));
+        assert_eq!(
+            read("x11 sh -c startx"),
+            Ok(Command::X11(vec![
+                "sh".into(),
+                "-c".into(),
+                "startx".into()
+            ]))
+        );
         assert_eq!(
             read("worker text --config a.toml"),
             Ok(Command::Worker {
                 role: Role::Text,
-                config: Some("a.toml".into())
+                config: Some("a.toml".into()),
+                place: Place::default()
             })
         );
         assert_eq!(
@@ -234,7 +331,8 @@ mod tests {
             read("worker unlock"),
             Ok(Command::Worker {
                 role: Role::Unlock,
-                config: None
+                config: None,
+                place: Place::default()
             })
         );
         assert_eq!(read("look --clear"), Ok(Command::ClearLook));
@@ -287,6 +385,10 @@ mod tests {
             ("dance", "dance"),
             ("serve --theme a", "--theme"),
             ("lock --theme a", "--theme"),
+            ("serve --console 99", "99"),
+            ("serve --seat ../a", "../a"),
+            ("worker login --guest", "--guest"),
+            ("x11", "program"),
             ("worker", "role"),
             ("worker dance", "dance"),
             ("look", "option"),
