@@ -536,8 +536,9 @@ fn the_last_user_and_session_are_chosen() {
     assert!(screen.shows("Alex") && screen.shows("Sway"));
     screen.until(|app| matches!(app.stage, Stage::Asked { .. }));
     screen.press(Named::F3);
-    screen.press(Named::F3);
     assert!(screen.shows("Sam Example") && screen.shows("Hyprland"));
+    screen.press(Named::F3);
+    assert!(screen.shows("Alex") && screen.shows("Sway"));
 }
 
 #[test]
@@ -670,10 +671,7 @@ fn the_lock_screen_looks_like_the_login_screen() {
         screen.write("apple");
         screen.press(Named::Enter);
         screen.until(|app| app.note.is_some());
-        [asked, screen.places()].map(|mut places| {
-            places.retain(|(name, area)| name != "S" || area.height > 30.0);
-            places
-        })
+        [asked, screen.places()]
     };
     assert_eq!(shown(true), shown(false));
 }
@@ -740,6 +738,7 @@ fn without_sessions_or_users_the_text_console_is_named() {
         screen.press(Named::Enter);
         screen.press(Named::F2);
         screen.press(Named::F3);
+        screen.press(Named::F8);
     }
 }
 
@@ -927,7 +926,10 @@ fn full(steps: impl Into<Vec<Step>>) -> Screen {
 #[test]
 fn another_user_logs_in_with_a_typed_name() {
     let mut screen = Screen::ready([PASSWORD]);
+    assert!(!screen.shows("Other user"));
     screen.press(Named::F3);
+    assert!(screen.shows("Sam Example"));
+    screen.press(Named::F8);
     assert_eq!(screen.app.stage, Stage::Naming);
     assert!(screen.shows("Other user"));
     screen.write("olga");
@@ -945,7 +947,7 @@ fn another_user_logs_in_with_a_typed_name() {
 #[test]
 fn a_typed_name_can_be_corrected_and_left() {
     let mut screen = Screen::ready([PASSWORD]);
-    screen.press(Named::F3);
+    screen.press(Named::F8);
     screen.press(Named::Enter);
     screen.write("../olga");
     screen.press(Named::Enter);
@@ -957,13 +959,49 @@ fn a_typed_name_can_be_corrected_and_left() {
     screen.until(|app| matches!(app.stage, Stage::Asked { .. }));
     screen.press(Named::Escape);
     assert_eq!(screen.app.stage, Stage::Naming);
-    screen.press(Named::F3);
-    assert!(screen.shows("Sam Example"));
+    screen.app.can.leaves = true;
+    screen.press(Named::Escape);
+    assert!(screen.shows("Sam Example") && !screen.quit);
+}
+
+#[test]
+fn typing_a_name_is_switched_on_and_off_and_moves_nothing() {
+    let mut memory = Memory {
+        user: Some("alex".into()),
+        ..Memory::default()
+    };
+    memory.sessions.insert("alex".into(), "hyprland".into());
+    let mut screen = full([PASSWORD]);
+    let main = screen.app.main;
+    let now = chrono::Local::now();
+    screen.app = App::new(Config::default(), both(), sessions(), memory, now);
+    screen.app.main = main;
+    screen.app.layouts = layouts();
+    screen.app.can.speaks = true;
+    screen.send(Message::Resized(screen.main, Size::new(1600.0, 900.0)));
+    screen.dress();
+    screen.save("other-off");
+    let before = screen.places();
+    let still: Vec<_> = before
+        .iter()
+        .filter(|(name, area)| name != "Alex" && (name != "A" || area.height < 30.0))
+        .cloned()
+        .collect();
+    assert!(still.len() + 2 == before.len(), "{before:?}");
+    for back in [Named::F8, Named::F3, Named::Escape] {
+        screen.press(Named::F8);
+        assert!(screen.app.is_other() && screen.shows("Other user"));
+        screen.assert_unmoved(&still, "the typed name");
+        screen.save("other-on");
+        screen.press(back);
+        assert!(!screen.app.is_other() && screen.shows("Alex"));
+        screen.assert_unmoved(&before, "the user who was chosen before");
+    }
 }
 
 #[test]
 fn a_name_that_was_typed_the_last_time_is_filled_in_unless_it_is_hidden() {
-    let named = |hidden: Vec<String>| {
+    let named = |users: Vec<User>, hidden: Vec<String>| {
         let memory = Memory {
             user: Some("olga".into()),
             ..Memory::default()
@@ -973,18 +1011,28 @@ fn a_name_that_was_typed_the_last_time_is_filled_in_unless_it_is_hidden() {
             ..Config::default()
         };
         let now = chrono::Local::now();
-        App::new(config, sam(), sessions(), memory, now)
+        App::new(config, users, sessions(), memory, now)
     };
-    let app = named(Vec::new());
-    assert_eq!((app.stage, app.answer.as_str()), (Stage::Naming, "olga"));
-    assert_eq!(named(vec!["olga".into()]).chosen().unwrap().name, "sam");
+    let filled = |app: App| {
+        assert_eq!(app.stage, Stage::Naming);
+        app.answer
+    };
+    assert_eq!(filled(named(Vec::new(), Vec::new())), "olga");
+    assert_eq!(filled(named(Vec::new(), vec!["olga".into()])), "");
+    for (hidden, name) in [(Vec::new(), "olga"), (vec!["olga".into()], "")] {
+        let mut app = named(sam(), hidden);
+        assert_eq!(app.chosen().unwrap().name, "sam");
+        assert!(app.answer.is_empty());
+        app.handle(Message::ToggleOther);
+        assert_eq!(filled(app), name);
+    }
 }
 
 #[test]
 fn names_are_not_typed_when_this_is_switched_off() {
     let mut screen = Screen::ready([PASSWORD]);
     screen.app.config.other_users = false;
-    screen.press(Named::F3);
+    screen.press(Named::F8);
     assert!(screen.shows("Sam Example"));
 }
 
@@ -1088,7 +1136,7 @@ fn the_password_is_shown_only_while_it_is_wanted() {
     assert!(!screen.app.revealed);
     screen.until(|app| app.note.is_some() && matches!(app.stage, Stage::Asked { .. }));
     screen.press(Named::F7);
-    screen.press(Named::F3);
+    screen.press(Named::F8);
     assert!(!screen.app.revealed);
 }
 

@@ -77,11 +77,12 @@ It is used from the next start. To go back, disable zestlogin and enable the ear
 | Escape | Clear the password, close the session list, go back to the last user or to the locked session |
 | F1 | Switch [speech](#speech) on or off |
 | F2 | Next session |
-| F3 | Next user. After the last one comes "Other user", where the name is typed. On the lock screen: [switch the user](#switch-the-user) |
+| F3 | Next user. On the lock screen: [switch the user](#switch-the-user) |
 | F4 | Arrange the monitors |
 | F5 | Next keyboard layout, when there is more than one |
 | F6 | Show or hide the keyboard on the screen |
 | F7 | Show or hide the password |
+| F8 | Switch "Other user" on or off, where the name of a user who is not in the list is typed. It is off when the login screen starts, unless no user is listed |
 | F10 | Suspend |
 | F11, twice | Restart |
 | F12, twice | Shut down |
@@ -300,7 +301,7 @@ busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DB
 | `clock` | `"%H:%M"` | Format of the time |
 | `date` | `"%A, %-d %B"` | Format of the date |
 | `hidden-users` | `[]` | Users that are not shown. They can still type their name |
-| `other-users` | `true` | Whether a name can be typed |
+| `other-users` | `true` | Whether F8 and its button are there to type a name |
 | `session-folders` | the `wayland-sessions` folders | Where Wayland sessions are looked for |
 | `x11-session-folders` | the `xsessions` folders | Where X11 sessions are looked for |
 | `console-session-folders` | `/etc/zestlogin/console-sessions`, `/usr/share/zestlogin/console-sessions` | Where console sessions are looked for |

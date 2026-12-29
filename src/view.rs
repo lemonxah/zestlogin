@@ -275,6 +275,19 @@ fn status(app: &App, palette: Palette, unit: f32) -> Element<'_, Message> {
     if let Some(battery) = app.battery {
         parts = parts.push(level(app, battery, palette, unit));
     }
+    if app.has_other() {
+        let (words, message) = ("Other user", Message::ToggleOther);
+        let sign = sign(&symbols::PERSON, palette.text).into();
+        let press = press(&palette, unit, sign, 42.0, app.is_other(), Some(message));
+        parts = parts.push(named(
+            app,
+            palette,
+            unit,
+            press,
+            key(app, words, "F8"),
+            BELOW,
+        ));
+    }
     if app.can.speaks {
         let (words, message) = ("Read the screen aloud", Message::ToggleSpeech);
         let sign = sign(&symbols::SPEAKER, palette.text).into();
@@ -656,17 +669,15 @@ fn notes(app: &App, palette: Palette, unit: f32) -> Element<'_, Message> {
 fn others(app: &App, palette: Palette, unit: f32) -> Element<'_, Message> {
     let side = FACE * unit;
     let whole = side + 8.0 * unit;
-    let count = app.users.len() + usize::from(app.has_other());
-    let faces = (0..count).filter(|_| count > 1).map(|at| {
+    let count = app.users.len();
+    let users = app.users.iter().enumerate().filter(|_| count > 1);
+    let faces = users.map(|(at, user)| {
         let chosen = at == app.user;
-        let user = app.users.get(at);
-        let face = user.map_or_else(|| stranger(palette, side), |user| picture(app, user, side));
-        let press = button(face)
+        let press = button(picture(app, user, side))
             .padding(4.0 * unit)
             .on_press(Message::ChooseUser(at))
             .style(move |_, status| style::quiet(&palette, status, whole / 2.0, chosen));
-        let title = user.map_or_else(|| app.words.say("Other user"), |user| user.title.clone());
-        named(app, palette, unit, press, title, BELOW)
+        named(app, palette, unit, press, user.title.clone(), BELOW)
     });
     let faces = iced::widget::Row::with_children(faces)
         .spacing(6.0 * unit)

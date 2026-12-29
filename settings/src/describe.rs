@@ -427,7 +427,7 @@ fn users_page(facts: &Facts, config: &Config) -> Json {
              "help": "A hidden user can still log in by typing the name.",
              "value": shown, "usual": names, "options": options},
             {"id": "other-users", "label": "Type a name", "type": "toggle",
-             "help": "Shows an entry for users who are not in the list.",
+             "help": "Shows a button on the login screen for users who are not in the list.",
              "value": config.other_users, "usual": usual.other_users},
         ]}, {"title": "Without a password", "admin": true, "fields": [
             {"id": "autologin", "label": "Log in when the computer starts", "type": "choice",

@@ -76,6 +76,7 @@ pub enum Message {
     News(u64, News),
     Finger(u64, News),
     ChooseUser(usize),
+    ToggleOther,
     ChooseSession(usize),
     ToggleSessions,
     Power(Power),
@@ -135,6 +136,7 @@ pub struct App {
     pub words: Words,
     pub users: Vec<User>,
     pub user: usize,
+    listed: usize,
     pub typed: Option<User>,
     pub sessions: Vec<Session>,
     pub session: usize,
@@ -205,15 +207,7 @@ impl App {
     ) -> Self {
         let last = memory.user.as_ref();
         let known = users.iter().position(|user| last == Some(&user.name));
-        let unknown = last.filter(|name| {
-            known.is_none() && config.other_users && !config.hidden_users.contains(name)
-        });
-        let unknown = unknown.cloned();
-        let user = match (known, &unknown) {
-            (Some(at), _) => at,
-            (None, Some(_)) => users.len(),
-            (None, None) => 0,
-        };
+        let user = known.unwrap_or(0);
         let wants_board = config.screen_keyboard == ScreenKeyboard::Always;
         let mut app = Self {
             config,
@@ -222,6 +216,7 @@ impl App {
             words,
             users,
             user,
+            listed: user,
             typed: None,
             sessions,
             session: 0,
@@ -275,9 +270,7 @@ impl App {
         app.effects
             .extend(app.users.iter().cloned().map(Effect::Load));
         app.enter();
-        if let Some(name) = unknown {
-            app.answer = name;
-        }
+        app.recall_name();
         if app.sessions.is_empty() {
             app.fail(NO_SESSIONS);
         } else if app.users.is_empty() && !app.has_other() {
@@ -663,14 +656,38 @@ impl App {
         }
     }
 
-    fn choose_user(&mut self, at: usize) {
-        let last = self.users.len() + usize::from(self.has_other());
-        if at < last && at != self.user && !self.is_busy() {
-            self.user = at;
-            self.typed = None;
-            self.enter();
-            self.say_user();
+    fn recall_name(&mut self) {
+        let Some(name) = &self.memory.user else {
+            return;
+        };
+        let is_listed = self.users.iter().any(|user| user.name == *name);
+        if self.stage == Stage::Naming && !is_listed && !self.config.hidden_users.contains(name) {
+            self.answer = name.clone();
         }
+    }
+
+    fn turn_to(&mut self, at: usize) {
+        self.user = at;
+        self.typed = None;
+        self.enter();
+        self.say_user();
+    }
+
+    fn choose_user(&mut self, at: usize) {
+        if at < self.users.len() && at != self.user && !self.is_busy() {
+            self.turn_to(at);
+        }
+    }
+
+    fn toggle_other(&mut self) {
+        if self.is_other() {
+            self.choose_user(self.listed);
+        } else if self.has_other() && !self.is_busy() {
+            self.listed = self.user;
+            self.turn_to(self.users.len());
+            self.recall_name();
+        }
+        self.effects.push(Effect::Focus);
     }
 
     fn next_user(&mut self) {
@@ -678,10 +695,12 @@ impl App {
             self.effects.push(Effect::Switch);
             return;
         }
-        let last = self.users.len() + usize::from(self.has_other());
-        if last > 0 {
-            self.choose_user((self.user + 1) % last);
-        }
+        let next = if self.is_other() {
+            self.listed
+        } else {
+            (self.user + 1) % self.users.len()
+        };
+        self.choose_user(next);
     }
 
     fn say_session(&mut self) {
@@ -737,6 +756,8 @@ impl App {
             } else if !was_open && self.typed.take().is_some() {
                 self.enter();
                 self.say_user();
+            } else if !was_open && self.is_other() && !self.users.is_empty() {
+                self.choose_user(self.listed);
             } else if !was_open {
                 self.leave();
             }
@@ -1143,6 +1164,7 @@ impl App {
             Named::F5 => self.next_layout(),
             Named::F6 => self.toggle_board(),
             Named::F7 => self.reveal(),
+            Named::F8 => self.toggle_other(),
             Named::F10 => self.press_power(Power::Suspend),
             Named::F11 => self.press_power(Power::Restart),
             Named::F12 => self.press_power(Power::ShutDown),
@@ -1227,6 +1249,7 @@ impl App {
                     self.choose_user(at);
                 }
             }
+            Message::ToggleOther => self.toggle_other(),
             Message::ChooseSession(at) => self.choose_session(at),
             Message::ToggleSessions => {
                 self.choosing_session = !self.choosing_session;

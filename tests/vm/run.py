@@ -692,7 +692,7 @@ def endings(machine):
     assert "Broken has ended after 0 s (exit code 3)" in log, log
     step(machine, "a session that ends at once is told, with its output in the journal and the keyboard layout of the system")
 
-    machine.press("f3")
+    machine.press("f8")
     time.sleep(0.6)
     machine.type("olga")
     machine.press("ret")
@@ -755,7 +755,6 @@ def switching(machine):
     machine.wait("a third login screen", GREET)
     greeter(machine)
     locked(machine, "olga", True)
-    machine.press("f3")
     machine.press("f3")
     time.sleep(0.8)
     machine.picture("4-return")

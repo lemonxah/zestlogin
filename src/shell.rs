@@ -497,7 +497,7 @@ pub fn heard(event: Event, status: event::Status, id: window::Id) -> Option<Mess
             Named::Enter if status == event::Status::Captured => None,
             Named::Enter | Named::Escape => Some(Message::Key(key)),
             Named::F1 | Named::F2 | Named::F3 | Named::F4 => Some(Message::Key(key)),
-            Named::F5 | Named::F6 | Named::F7 => Some(Message::Key(key)),
+            Named::F5 | Named::F6 | Named::F7 | Named::F8 => Some(Message::Key(key)),
             Named::ArrowLeft | Named::ArrowRight | Named::ArrowUp | Named::ArrowDown => {
                 Some(Message::Key(key))
             }
