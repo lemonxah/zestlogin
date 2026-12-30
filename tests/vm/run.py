@@ -504,7 +504,8 @@ def bus(machine):
     file = "cat /etc/zestlogin/config.toml"
     before = machine.run(file)
     description = json.loads(json.loads(machine.run(f"{CALL} --json=short Describe"))["data"][0])
-    fields = {field["id"]: field for page in description["pages"] for group in page["groups"] for field in group["fields"]}
+    inside = lambda page: [group for item in page.get("items") or [] for tab in item["tabs"] for group in tab["groups"]]
+    fields = {field["id"]: field for page in description["pages"] for group in page["groups"] + inside(page) for field in group["fields"]}
     assert description.get("problem") is None, description["problem"]
     assert {"own.background", "arrangement", "monitors.Virtual-1.mode", "keyboard", "clock"} <= fields.keys(), fields.keys()
     step(machine, "the settings are described on the session bus")
