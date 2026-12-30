@@ -1,3 +1,4 @@
+use crate::design::{Design, Panels};
 use crate::layout::Fit;
 use crate::look::{self, Publish};
 use crate::place::{self, Place};
@@ -18,7 +19,10 @@ Commands:
            when the password of your user is typed
   switch   Lock the running session and show a login screen for another user.
            A user who is already logged in gets the running session back
-  look     Set the background, colours and picture of your user.
+  look     Set the layout, background, colours and picture of your user.
+  design   Open a window to make a layout of your own
+  layout   Write a layout as a TOML file to the standard output: the name of a
+           built-in one, or own for yours
 
 Commands that serve starts:
   worker   Hold one PAM session: graphical, text or login.
@@ -33,7 +37,7 @@ Commands that serve starts:
 Command that the settings app starts through pkexec:
   configure Read changes for everyone as JSON from the standard input, as root
 
-Options of serve, worker, greet, demo and lock:
+Options of serve, worker, greet, demo, design and lock:
   --config <file>      Read this file, not /etc/zestlogin/config.toml
 
 Options of serve and worker, which serve sets for its other login screens:
@@ -41,7 +45,17 @@ Options of serve and worker, which serve sets for its other login screens:
   --seat <name>        Use this seat, not seat0
   --guest              End when the user goes back. Only for serve
 
+Options of demo:
+  --layout <layout>    Show this layout. A TOML file is read again whenever it
+                       changes
+
 Options of look:
+  --layout <layout>    Where the parts of the login and lock screens are:
+                       classic, centre, side-panel, dock, tiles, corners,
+                       big-clock, a TOML file with a layout of your own, or
+                       own for the last such file
+  --panels <kind>      Whether the background shines through the panels
+                       (frosted) or not (solid)
   --background <file>  Picture (JPEG, PNG, WebP), GIF or video for all monitors.
                        Replaces the backgrounds that were set before
   --monitor <name> <file>
@@ -90,6 +104,11 @@ pub enum Command {
     Text,
     Demo {
         config: Option<PathBuf>,
+        layout: Option<PathBuf>,
+    },
+    Layout(Option<Design>),
+    Design {
+        config: Option<PathBuf>,
     },
     Lock {
         config: Option<PathBuf>,
@@ -118,8 +137,25 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Str
                 Ok(Command::X11(words))
             };
         }
-        "serve" | "worker" | "child" | "greet" | "text" | "demo" | "lock" | "look" | "switch"
-        | "configure" => {}
+        "layout" => {
+            let name = arguments
+                .next()
+                .ok_or("layout needs the name of a layout")?;
+            if matches!(name.as_str(), "-h" | "--help") {
+                return Ok(Command::Print(HELP.into()));
+            }
+            let design = Design::named(&name);
+            if design.is_none() && name != look::KEPT {
+                let known = Design::ALL.map(Design::name).join(", ");
+                return Err(format!("{name} is not a layout: use {known} or own"));
+            }
+            return match arguments.next() {
+                Some(option) => Err(format!("{option} is not an option of layout")),
+                None => Ok(Command::Layout(design)),
+            };
+        }
+        "serve" | "worker" | "child" | "greet" | "text" | "demo" | "design" | "lock" | "look"
+        | "switch" | "configure" => {}
         other => return Err(format!("{other} is not a command")),
     }
     let mut role = Role::Login;
@@ -136,6 +172,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Str
     let mut publish = Publish::default();
     let mut clear = false;
     let mut fit = None;
+    let mut layout = None;
     while let Some(option) = arguments.next() {
         let place = match (command.as_str(), option.as_str()) {
             (_, "-h" | "--help") => return Ok(Command::Print(HELP.into())),
@@ -162,6 +199,26 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Str
                 clear = true;
                 continue;
             }
+            ("look", "--layout") => {
+                let name = arguments.next().ok_or("--layout needs a name or a file")?;
+                if name != look::KEPT && !name.ends_with(".toml") && Design::named(&name).is_none()
+                {
+                    let known = Design::ALL.map(Design::name).join(", ");
+                    return Err(format!(
+                        "{name} is not a layout: use {known}, own or a TOML file"
+                    ));
+                }
+                publish.layout = Some(name);
+                continue;
+            }
+            ("look", "--panels") => {
+                let name = arguments.next().ok_or("--panels needs a word")?;
+                let panels = Panels::named(&name);
+                let mistake = || format!("{name} is not a kind of panel: use frosted or solid");
+                publish.panels = Some(panels.ok_or_else(mistake)?);
+                continue;
+            }
+            ("demo", "--layout") => &mut layout,
             ("look", "--fit") => {
                 let name = arguments.next().ok_or("--fit needs a word")?;
                 let known = Fit::ALL.into_iter().find(|fit| fit.name() == name);
@@ -219,7 +276,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Str
             ("look", "--background") => &mut publish.background,
             ("look", "--theme") => &mut publish.theme,
             ("look", "--picture") => &mut publish.picture,
-            ("serve" | "worker" | "greet" | "demo" | "lock", "--config") => &mut config,
+            ("serve" | "worker" | "greet" | "demo" | "design" | "lock", "--config") => &mut config,
             _ => return Err(format!("{option} is not an option of {command}")),
         };
         let value = arguments
@@ -246,7 +303,8 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Str
         "child" => Ok(Command::Child),
         "greet" => Ok(Command::Greet { config }),
         "text" => Ok(Command::Text),
-        "demo" => Ok(Command::Demo { config }),
+        "demo" => Ok(Command::Demo { config, layout }),
+        "design" => Ok(Command::Design { config }),
         "lock" => Ok(Command::Lock { config }),
         "configure" => Ok(Command::Configure),
         _ if clear && publish == Publish::default() => Ok(Command::ClearLook),
@@ -360,6 +418,37 @@ mod tests {
     }
 
     #[test]
+    fn layouts_are_read() {
+        assert_eq!(
+            read("look --layout side-panel --panels solid"),
+            Ok(Command::Look(Publish {
+                layout: Some("side-panel".into()),
+                panels: Some(Panels::Solid),
+                ..Publish::default()
+            }))
+        );
+        assert_eq!(read("layout dock"), Ok(Command::Layout(Some(Design::Dock))));
+        assert_eq!(read("layout own"), Ok(Command::Layout(None)));
+        assert_eq!(read("design"), Ok(Command::Design { config: None }));
+        assert_eq!(
+            read("demo --layout my.toml"),
+            Ok(Command::Demo {
+                config: None,
+                layout: Some("my.toml".into())
+            })
+        );
+        for name in ["own", "a.toml"] {
+            assert_eq!(
+                read(&format!("look --layout {name}")),
+                Ok(Command::Look(Publish {
+                    layout: Some(name.into()),
+                    ..Publish::default()
+                }))
+            );
+        }
+    }
+
+    #[test]
     fn effects_are_read() {
         let effects = Effects {
             ripples: true,
@@ -393,6 +482,13 @@ mod tests {
             ("worker dance", "dance"),
             ("look", "option"),
             ("look --theme", "--theme"),
+            ("look --layout", "--layout"),
+            ("look --layout round", "side-panel"),
+            ("look --panels wood", "frosted"),
+            ("lock --layout dock", "--layout"),
+            ("layout", "name"),
+            ("layout round", "big-clock"),
+            ("layout dock --file", "--file"),
             ("look --monitor DP-1", "--monitor"),
             ("look --monitor ../a b", "../a"),
             ("look --fit spread", "--background"),

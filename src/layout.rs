@@ -11,8 +11,6 @@ pub fn shared_area(area: Rectangle) -> zestwall_engine::Area {
     zestwall_engine::Area::new(area.x, area.y, area.width, area.height)
 }
 
-const BESIDE: f32 = 560.0;
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spot {
     pub area: Rectangle,
@@ -34,6 +32,16 @@ impl Spot {
         );
         covered(area, self.canvas, picture)
     }
+
+    pub fn share(&self, inner: Rectangle, picture: Size) -> Rectangle {
+        let part = self.part(inner, picture);
+        Rectangle {
+            x: part.x / picture.width,
+            y: part.y / picture.height,
+            width: part.width / picture.width,
+            height: part.height / picture.height,
+        }
+    }
 }
 
 pub fn desk_size(monitors: &Rows) -> Size {
@@ -47,42 +55,6 @@ pub fn desk_size(monitors: &Rows) -> Size {
 
 pub fn unit(window: Size) -> f32 {
     (window.height / 1080.0).clamp(0.7, 2.4)
-}
-
-pub fn radius(window: Size) -> f32 {
-    26.0 * unit(window)
-}
-
-pub fn panel(window: Size) -> Rectangle {
-    let unit = unit(window);
-    let margin = (28.0 * unit).round();
-    let width = (460.0 * unit)
-        .round()
-        .min(window.width - 2.0 * margin)
-        .max(0.0);
-    Rectangle::new(
-        Point::new(margin, margin),
-        Size::new(width, (window.height - 2.0 * margin).max(0.0)),
-    )
-}
-
-pub fn board(window: Size) -> Rectangle {
-    let panel = panel(window);
-    let margin = panel.x;
-    let left = panel.x + panel.width + margin;
-    let beside = window.width - left - margin;
-    let (x, width, part) = if beside >= BESIDE * unit(window) {
-        (left, beside, 0.45)
-    } else {
-        (margin, window.width - 2.0 * margin, 0.29)
-    };
-    let height = window.height * part;
-    Rectangle {
-        x,
-        y: window.height - margin - height,
-        width: width.max(0.0),
-        height,
-    }
 }
 
 pub fn desk(rows: &[Vec<Size>], space: Size) -> f32 {
@@ -120,28 +92,6 @@ pub fn covered(area: Rectangle, window: Size, picture: Size) -> Rectangle {
 mod tests {
     use super::*;
     use crate::screens::Monitor;
-
-    #[test]
-    fn the_panel_fits_every_window() {
-        for (width, height) in [(3840.0, 2160.0), (1920.0, 1080.0), (400.0, 300.0)] {
-            let window = Size::new(width, height);
-            let panel = panel(window);
-            assert!(panel.x + panel.width <= width);
-            assert!(panel.y + panel.height <= height);
-        }
-    }
-
-    #[test]
-    fn the_keyboard_is_beside_the_panel_or_under_the_field() {
-        for (width, height) in [(3840.0, 2160.0), (1920.0, 1080.0), (1024.0, 600.0)] {
-            let window = Size::new(width, height);
-            let (panel, board) = (panel(window), board(window));
-            assert!(board.x >= panel.x + panel.width);
-            assert!(board.x + board.width <= width && board.y + board.height <= height);
-        }
-        let upright = board(Size::new(1080.0, 1920.0));
-        assert!(upright.y > 0.66 * 1920.0 && upright.width > 900.0);
-    }
 
     #[test]
     fn the_picture_of_the_desk_fits_its_space() {

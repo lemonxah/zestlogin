@@ -7,8 +7,10 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use zestlogin::config::{self, Config, Picture, Rotation, ScreenKeyboard};
+use zestlogin::design::{Design, Panels};
+use zestlogin::drawing;
 use zestlogin::layout::Fit;
-use zestlogin::look;
+use zestlogin::look::{self, Shape as Drawn};
 use zestlogin::palette::Palette;
 use zestlogin::power::Power;
 use zestlogin::words::LANGUAGES;
@@ -235,12 +237,15 @@ fn scene(facts: &Facts, config: &Config, now: &DateTime<Local>) -> Json {
         "wind": "own.effects.wind",
         "picture": "own.background",
         "face": "own.picture",
+        "background": "own.colours.background",
         "accent": "own.colours.accent",
         "danger": "own.colours.danger",
         "text": "own.colours.text",
         "muted": "own.colours.text-muted",
         "raised": "own.colours.surface-raised",
         "border": "own.colours.border",
+        "layout": "own.layout",
+        "panels": "own.panels",
     });
     if has_ways {
         fields["way"] = "own.way".into();
@@ -300,6 +305,73 @@ fn effects(facts: &Facts, config: &Config) -> Json {
         {"id": "own.effects.wind", "label": "Wind", "type": "number",
          "value": plain(now.wind), "usual": plain(usual.wind),
          "min": 0.0, "max": 3.0, "step": 0.1, "unit": "×"},
+    ])
+}
+
+fn drawing(facts: &Facts, config: &Config, shape: &Drawn) -> Json {
+    let names = facts.users.iter().map(|user| &user.name);
+    let users = names.filter(|name| !config.hidden_users.contains(name));
+    let users = users.count();
+    let draw = |locks| drawing::shape(shape, config, users, locks);
+    json!({"lock": draw(true), "login": draw(false)})
+}
+
+fn panel_options() -> [Json; 2] {
+    Panels::ALL.map(|panels| choice(panels.name(), panels.label()))
+}
+
+fn layouts(facts: &Facts, config: &Config) -> Json {
+    let drawn = |value: &str, label: &str, shape: &Drawn| {
+        let mut option = choice(value, label);
+        option["drawing"] = drawing(facts, config, shape);
+        option
+    };
+    let mut options: Vec<Json> = Design::ALL
+        .into_iter()
+        .map(|design| drawn(design.name(), design.label(), &design.into()))
+        .collect();
+    let common = config.shape();
+    if let Drawn::Own(own) = &common {
+        let label = if own.name.is_empty() {
+            "Layout for everyone"
+        } else {
+            &own.name
+        };
+        options.push(drawn(&config.layout, label, &common));
+    }
+    let kept = look::kept(&facts.folder);
+    if let Some(own) = &kept {
+        let label = if own.name.is_empty() {
+            "Your own"
+        } else {
+            &own.name
+        };
+        options.push(drawn(look::KEPT, label, &Drawn::Own(own.clone())));
+    }
+    let usual = match &common {
+        Drawn::Known(design) => design.name(),
+        Drawn::Own(_) => &config.layout,
+    };
+    let shape = look::shape(&facts.folder);
+    let value = match &shape {
+        Some(Drawn::Known(design)) => design.name(),
+        Some(Drawn::Own(_)) => look::KEPT,
+        None => usual,
+    };
+    let file = (value == look::KEPT).then(|| look::layout_file(&facts.folder));
+    let panels = look::panels(&facts.folder).unwrap_or(config.panels);
+    json!([
+        {"id": "own.layout", "label": "Layout", "type": "choice",
+         "help": "Where the parts of the login and lock screens are.",
+         "value": value, "usual": usual, "options": options},
+        {"id": "own.panels", "label": "Panels", "type": "choice", "spread": true,
+         "value": panels.name(), "usual": config.panels.name(), "options": panel_options()},
+        {"id": "own.layout-edit", "label": "Your own layout", "type": "action",
+         "help": "Opens a window in which you move and resize the parts of the screen.",
+         "button": if kept.is_some() { "Change it" } else { "Make one" }},
+        {"id": "own.layout-file", "label": "Layout file", "type": "file",
+         "help": "A TOML file with a layout, such as one from another computer.",
+         "value": file, "endings": ["toml"]},
     ])
 }
 
@@ -396,6 +468,7 @@ fn own_page(facts: &Facts, config: &Config, now: &DateTime<Local>) -> Json {
         "columns": true,
         "groups": [
             {"fields": [scene(facts, config, now)]},
+            {"title": "Layout", "fields": layouts(facts, config)},
             {"title": "Background", "note": note, "fields": backgrounds},
             {"title": "Effects", "fields": effects(facts, config)},
             {"title": "You and your colours", "fields": own},
@@ -651,7 +724,24 @@ fn users_page(facts: &Facts, config: &Config) -> Json {
             {"id": "fingerprint", "label": "Fingerprint", "type": "toggle",
              "help": "Reads a finger while the password is asked, if there is a reader and fprintd.",
              "value": config.fingerprint, "usual": usual.fingerprint},
-        ]}],
+        ]}, common_layout(config)],
+    })
+}
+
+fn common_layout(config: &Config) -> Json {
+    let usual = Config::default();
+    let designs = Design::ALL.map(|design| choice(design.name(), design.label()));
+    json!({
+        "title": "Layout", "admin": true,
+        "note": "For users who have not chosen a layout.",
+        "fields": [
+            {"id": "layout", "label": "Layout", "type": "choice",
+             "value": config.layout, "usual": usual.layout,
+             "options": with_current(designs.into(), Some(&config.layout))},
+            {"id": "panels", "label": "Panels", "type": "choice", "spread": true,
+             "value": config.panels.name(), "usual": usual.panels.name(),
+             "options": panel_options()},
+        ],
     })
 }
 
@@ -768,6 +858,48 @@ mod tests {
         assert_eq!(card["name"], "Sam Example");
         assert_eq!(card["views"][1]["words"], "zestwm");
         assert_eq!(card["button"]["id"], "preview");
+    }
+
+    #[test]
+    fn every_layout_is_offered_with_a_drawing() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut facts = facts(folder.path(), "layout = \"dock\"\npanels = \"solid\"\n");
+        facts.folder = folder.path().join("own");
+        let shown = |facts: &Facts| fields(&describe(facts, &Local::now()));
+        let known = shown(&facts);
+        let layout = &known["own.layout"];
+        assert_eq!(
+            (&layout["value"], &layout["usual"]),
+            (&json!("dock"), &json!("dock"))
+        );
+        assert_eq!(known["own.panels"]["value"], "solid");
+        assert_eq!(known["layout"]["value"], "dock");
+        assert_eq!(known["own.layout-edit"]["button"], "Make one");
+        let options = layout["options"].as_array().unwrap();
+        assert_eq!(options.len(), Design::ALL.len());
+        for option in options {
+            for view in ["lock", "login"] {
+                let parts = option["drawing"][view].as_array().unwrap();
+                assert!(parts.iter().any(|part| part["kind"] == "field"));
+                assert!(parts.iter().all(|part| part["x"].is_number()));
+            }
+        }
+        let own = zestlogin::own::Own::from_design(Design::Tiles);
+        let changes = look::Changes {
+            shape: Some(Some(Drawn::Own(own.into()))),
+            ..look::Changes::default()
+        };
+        look::change(&changes, &facts.folder).unwrap();
+        let known = shown(&facts);
+        let layout = &known["own.layout"];
+        assert_eq!(layout["value"], "own");
+        let last = layout["options"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            (&last["value"], &last["label"]),
+            (&json!("own"), &json!("My tiles"))
+        );
+        assert!(known["own.layout-file"]["value"].is_string());
+        assert_eq!(known["own.layout-edit"]["button"], "Change it");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::arrangement::Arrangement;
 use crate::config::{self, Config};
+use crate::design::Design;
 use crate::look::is_a_monitor;
 use crate::{service, shell};
 use nix::unistd::{Uid, User, setgid, setgroups, setuid};
@@ -11,7 +12,9 @@ use std::path::Path;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 const LONGEST: u64 = 1 << 20;
-const PLAIN: [&str; 13] = [
+const PLAIN: [&str; 15] = [
+    "layout",
+    "panels",
     "monitor",
     "font",
     "clock",
@@ -107,6 +110,11 @@ fn is_a_keyboard_name(json: &Json) -> bool {
     json.is_null() || json.is_boolean() || json.as_str().is_some_and(|name| name.chars().all(fits))
 }
 
+fn is_a_layout(name: &str) -> bool {
+    let is_a_file = Path::new(name).is_absolute() && name.ends_with(".toml");
+    Design::named(name).is_some() || is_a_file
+}
+
 fn is_a_name(json: &Json) -> bool {
     json.is_null()
         || json
@@ -144,6 +152,9 @@ pub fn change(old: &str, changes: &Changes) -> Result<String, String> {
             }
             ("clock" | "date", Json::String(format)) if !config::is_a_time_format(format) => {
                 return Err(format!("{format} is not a time format"));
+            }
+            ("layout", Json::String(name)) if !is_a_layout(name) => {
+                return Err(format!("{name} is not a layout"));
             }
             (name, json) if PLAIN.contains(&name) => put(document.as_table_mut(), name, json)?,
             _ => return Err(format!("{name} cannot be changed here")),

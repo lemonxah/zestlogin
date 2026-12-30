@@ -3,11 +3,12 @@ use crate::battery::Battery;
 use crate::board::{Board, Press};
 use crate::config::{Config, ScreenKeyboard};
 use crate::conversation::Order;
+use crate::design::{Content, Pane, Panels, Plan};
 use crate::ended::{Ended, JOURNAL};
 use crate::film::{Film, Reel};
 use crate::keyboard::Layout;
 use crate::layout::{self, Spot};
-use crate::look::{self, Background, Look};
+use crate::look::{self, Background, Look, Shape};
 use crate::memory::Memory;
 use crate::power::Power;
 use crate::projector::{Grid, Overlay};
@@ -21,6 +22,7 @@ use iced::animation::{Animation, Easing};
 use iced::keyboard::key::Named;
 use iced::widget::image::Handle;
 use iced::{Point, Rectangle, Size, Vector, window};
+use image::RgbaImage;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -143,7 +145,8 @@ pub struct App {
     pub memory: Memory,
     pub looks: BTreeMap<String, Look>,
     pub plain: Look,
-    pub frost: Option<Handle>,
+    soft: Option<(RgbaImage, Spot)>,
+    frosts: Vec<(Pane, Option<Handle>)>,
     pub answer: String,
     pub stage: Stage,
     pub note: Option<Note>,
@@ -170,8 +173,10 @@ pub struct App {
     pub instant: Instant,
     pub appear: Animation<bool>,
     pub shaken: Option<Instant>,
+    refused: bool,
     pub main: Option<window::Id>,
     pub size: Size,
+    pub stands_for: Option<Size>,
     turn: u64,
     finger_turn: u64,
     finger_again: Option<u8>,
@@ -208,6 +213,11 @@ impl App {
         let last = memory.user.as_ref();
         let known = users.iter().position(|user| last == Some(&user.name));
         let user = known.unwrap_or(0);
+        let plain = Look {
+            shape: config.shape(),
+            panels: config.panels,
+            ..Look::default()
+        };
         let wants_board = config.screen_keyboard == ScreenKeyboard::Always;
         let mut app = Self {
             config,
@@ -222,8 +232,9 @@ impl App {
             session: 0,
             memory,
             looks: BTreeMap::new(),
-            plain: Look::default(),
-            frost: None,
+            plain,
+            soft: None,
+            frosts: Vec::new(),
             answer: String::new(),
             stage: Stage::Idle,
             note: None,
@@ -252,8 +263,10 @@ impl App {
                 .duration(Duration::from_millis(350))
                 .easing(Easing::EaseOutCubic),
             shaken: None,
+            refused: false,
             main: None,
             size: Size::new(1920.0, 1080.0),
+            stands_for: None,
             turn: 0,
             finger_turn: 0,
             finger_again: None,
@@ -367,6 +380,89 @@ impl App {
         self.chosen()
             .and_then(|user| self.looks.get(&user.name))
             .unwrap_or(&self.plain)
+    }
+
+    pub fn is_wrong(&self) -> bool {
+        self.shaken.is_some() || self.refused && self.note.as_ref().is_some_and(|note| note.error)
+    }
+
+    pub fn content(&self) -> Content {
+        let buttons = [self.has_other(), self.can.speaks, self.has_board()];
+        let tools = [self.can.leaves, self.can.switches, self.can_arrange()];
+        let count = |all: [bool; 3]| all.into_iter().filter(|is_there| *is_there).count();
+        Content {
+            users: self.users.len(),
+            tools: count(tools) + self.powers().len(),
+            buttons: count(buttons),
+            has_battery: self.battery.is_some(),
+            has_keys: self.keys().is_some(),
+        }
+    }
+
+    pub fn plan(&self) -> Plan {
+        let look = self.look();
+        let mut plan = match self.stands_for {
+            Some(screen) => {
+                let part = self.size.width / screen.width.max(1.0);
+                look.shape.plan(screen, self.content()).zoomed(part)
+            }
+            None => look.shape.plan(self.size, self.content()),
+        };
+        if look.panels == Panels::Solid {
+            for pane in &mut plan.panes {
+                pane.opacity = 1.0;
+            }
+        }
+        plan
+    }
+
+    pub fn wear(&mut self, shape: &Shape) {
+        self.plain.shape = shape.clone();
+        for look in self.looks.values_mut() {
+            look.shape = shape.clone();
+        }
+        self.frost_panes();
+    }
+
+    pub fn frost(&self, pane: &Pane) -> Option<&Handle> {
+        let known = self.frosts.iter().find(|(known, _)| known == pane);
+        known.and_then(|(_, frost)| frost.as_ref())
+    }
+
+    pub fn is_frosted(&self) -> bool {
+        self.frosts.iter().any(|(_, frost)| frost.is_some())
+    }
+
+    pub fn light(&self, area: Rectangle) -> Option<f32> {
+        let main = self.main_monitor();
+        let (background, spot) = self.scene(main.as_deref())?;
+        look::light(&background.small, spot.share(area, background.size))
+    }
+
+    fn frost_panes(&mut self) {
+        let panes = self.plan().panes;
+        if self.frosts.len() == panes.len()
+            && self
+                .frosts
+                .iter()
+                .zip(&panes)
+                .all(|((known, _), pane)| known == pane)
+        {
+            return;
+        }
+        let soft = self.soft.as_ref();
+        let old = std::mem::take(&mut self.frosts);
+        let frost = |pane: &Pane| {
+            let same = |(known, _): &&(Pane, _)| {
+                (known.area, known.radius) == (pane.area, pane.radius) && known.opacity < 1.0
+            };
+            if let Some((_, frost)) = old.iter().find(same) {
+                return frost.clone().filter(|_| pane.opacity < 1.0);
+            }
+            let (picture, spot) = soft.filter(|_| pane.opacity < 1.0)?;
+            look::frost(picture, spot, pane)
+        };
+        self.frosts = panes.into_iter().map(|pane| (pane, frost(&pane))).collect();
     }
 
     pub fn is_busy(&self) -> bool {
@@ -513,6 +609,7 @@ impl App {
     fn answer(&mut self) {
         self.early = false;
         self.submitted = true;
+        self.refused = false;
         self.note = None;
         self.revealed = false;
         self.stage = Stage::Checking;
@@ -613,6 +710,7 @@ impl App {
             }
             News::Refused { reason } => {
                 self.shaken = Some(self.instant);
+                self.refused = self.asked;
                 self.answer.zeroize();
                 let told = self.noted && self.note.as_ref().is_some_and(|note| note.error);
                 if let Some(reason) = reason {
@@ -821,6 +919,7 @@ impl App {
                 self.take_text(std::mem::take(&mut *text));
             }
             Press::Enter => self.submit(),
+            Press::Hide => self.board = None,
             Press::Shift => board.turn_shift(),
             Press::Other => board.other = !board.other,
         }
@@ -901,13 +1000,13 @@ impl App {
         }
     }
 
-    pub fn glass(&self, monitor: Option<&str>) -> Option<Overlay> {
+    pub fn glass(&self, monitor: Option<&str>, area: Rectangle) -> Option<Overlay> {
         let scenery = self.scenery.as_ref()?;
         if !scenery.settings.gas {
             return None;
         }
         let corner = self.area(monitor).position();
-        let panel = layout::panel(self.size) + Vector::new(corner.x, corner.y);
+        let panel = area + Vector::new(corner.x, corner.y);
         Some(Overlay {
             gas: self.gas.clone(),
             haze: scenery.gas_spot(layout::shared_area(panel)),
@@ -1175,12 +1274,22 @@ impl App {
     fn refresh(&mut self) {
         self.refresh_scenery();
         let main = self.main_monitor();
-        self.frost = self
+        self.soft = self
             .scene(main.as_deref())
-            .and_then(|(background, spot)| look::frost(&background.small, self.size, &spot));
+            .map(|(background, spot)| (look::soften(&background.small), spot));
+        self.frosts.clear();
+        self.frost_panes();
     }
 
     pub fn handle(&mut self, message: Message) {
+        let is_drawing = matches!(message, Message::Frame(_) | Message::Film(_));
+        self.act(message);
+        if !is_drawing {
+            self.frost_panes();
+        }
+    }
+
+    fn act(&mut self, message: Message) {
         match message {
             Message::Tick(now) => {
                 self.now = now;
@@ -1257,7 +1366,10 @@ impl App {
                 self.effects.push(Effect::Focus);
             }
             Message::Power(power) => self.press_power(power),
-            Message::Failed(text) => self.fail(text),
+            Message::Failed(text) => {
+                self.refused = false;
+                self.fail(text);
+            }
             Message::Reveal => self.reveal(),
             Message::NextLayout => self.next_layout(),
             Message::Layout(at) => self.use_layout(at),
@@ -1287,6 +1399,7 @@ impl App {
                 if shown {
                     self.refresh();
                     self.appear.go_mut(true, self.instant);
+                    self.effects.push(Effect::Focus);
                 }
             }
             Message::Resized(id, size) => {

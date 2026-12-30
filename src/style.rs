@@ -1,3 +1,4 @@
+use crate::design::Pane;
 use crate::palette::Palette;
 use iced::border::{self, Border};
 use iced::gradient::Linear;
@@ -28,24 +29,49 @@ pub fn backdrop(palette: &Palette) -> container::Style {
     container::Style::default().background(Background::Gradient(gradient.into()))
 }
 
-pub fn panel(palette: &Palette, radius: f32, frosted: bool) -> container::Style {
+pub fn pane(palette: &Palette, pane: &Pane) -> container::Style {
     container::Style {
         text_color: Some(palette.text),
-        background: Some(fade(palette.background, if frosted { 0.62 } else { 0.55 }).into()),
+        background: Some(fade(palette.background, pane.opacity).into()),
         border: Border {
             color: fade(palette.text, 0.12),
-            width: 1.0,
-            radius: border::radius(radius),
+            width: if pane.has_border { 1.0 } else { 0.0 },
+            radius: border::radius(pane.radius),
         },
         ..container::Style::default()
     }
 }
 
-pub fn card(palette: &Palette, radius: f32) -> container::Style {
-    container::Style {
-        background: Some(fade(palette.background, 0.86).into()),
-        ..panel(palette, radius, false)
+pub fn lit(palette: &Palette, status: button::Status, radius: f32, marked: bool) -> button::Style {
+    if marked {
+        strong(palette, status, radius)
+    } else {
+        quiet(palette, status, radius, false)
     }
+}
+
+pub fn boxed(palette: &Palette, status: button::Status, radius: f32) -> button::Style {
+    let alpha = match status {
+        button::Status::Hovered => 0.16,
+        button::Status::Pressed => 0.22,
+        button::Status::Active | button::Status::Disabled => 0.08,
+    };
+    button::Style {
+        background: Some(fade(palette.text, alpha).into()),
+        text_color: palette.text,
+        border: border::rounded(radius),
+        ..button::Style::default()
+    }
+}
+
+pub fn card(palette: &Palette, radius: f32) -> container::Style {
+    let area = Pane {
+        area: iced::Rectangle::default(),
+        radius,
+        opacity: 0.86,
+        has_border: true,
+    };
+    pane(palette, &area)
 }
 
 pub fn list(palette: &Palette, radius: f32) -> container::Style {

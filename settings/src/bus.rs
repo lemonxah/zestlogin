@@ -5,13 +5,15 @@ use chrono::Local;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use zbus::object_server::SignalEmitter;
 use zbus::{connection, fdo, interface};
+use zestlogin::look;
 
 pub const NAME: &str = "org.zest.Login";
 pub const PATH: &str = "/org/zest/Settings1";
@@ -29,6 +31,11 @@ struct State {
 struct Use(Arc<Mutex<State>>);
 
 struct Task(Use);
+
+struct Watched {
+    file: PathBuf,
+    seen: Option<SystemTime>,
+}
 
 struct Settings {
     folder: PathBuf,
@@ -87,7 +94,26 @@ impl Settings {
     }
 }
 
-async fn start(command: &mut Command, task: Task) -> Result<(), String> {
+impl Watched {
+    fn new(file: PathBuf) -> Self {
+        let mut watched = Self { file, seen: None };
+        watched.has_changed();
+        watched
+    }
+
+    fn has_changed(&mut self) -> bool {
+        let now = std::fs::metadata(&self.file).and_then(|data| data.modified());
+        let now = now.ok();
+        std::mem::replace(&mut self.seen, now) != now
+    }
+}
+
+async fn start(
+    command: &mut Command,
+    task: Task,
+    mut watched: Watched,
+    news: UnboundedSender<()>,
+) -> Result<(), String> {
     let text = |error: std::io::Error| error.to_string();
     let mut child = command
         .stdin(Stdio::null())
@@ -98,6 +124,9 @@ async fn start(command: &mut Command, task: Task) -> Result<(), String> {
     let mut messages = child.stderr.take().ok_or("there are no messages")?;
     if let Ok(ended) = timeout(START, child.wait()).await {
         if ended.map_err(text)?.success() {
+            if watched.has_changed() {
+                let _ = news.send(());
+            }
             return Ok(());
         }
         let mut reason = String::new();
@@ -107,9 +136,17 @@ async fn start(command: &mut Command, task: Task) -> Result<(), String> {
             .rfind(|line| !line.trim().is_empty() && !line.starts_with("note: "));
         return Err(last.unwrap_or("the program ended at once").to_owned());
     }
+    tokio::spawn(async move { tokio::io::copy(&mut messages, &mut tokio::io::sink()).await });
     tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut messages, &mut tokio::io::sink()).await;
-        let _ = child.wait().await;
+        loop {
+            let has_ended = timeout(START, child.wait()).await.is_ok();
+            if watched.has_changed() {
+                let _ = news.send(());
+            }
+            if has_ended {
+                break;
+            }
+        }
         drop(task);
     });
     Ok(())
@@ -135,14 +172,29 @@ impl Settings {
         Self::changed(&emitter).await.map_err(failed)
     }
 
-    async fn run(&self, action: &str) -> fdo::Result<()> {
+    async fn run(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        action: &str,
+    ) -> fdo::Result<()> {
         let task = self.used.start();
-        if action != "preview" {
-            return Err(failed(format!("{action} is not an action")));
-        }
+        let command = match action {
+            "preview" => "demo",
+            "own.layout-edit" => "design",
+            _ => return Err(failed(format!("{action} is not an action"))),
+        };
         let program = login_program(&std::env::current_exe().map_err(failed)?);
-        let mut command = Command::new(program);
-        start(command.arg("demo"), task).await.map_err(failed)
+        let emitter = emitter.into_owned();
+        let watched = Watched::new(look::layout_file(&self.folder));
+        let (news, mut heard) = unbounded_channel();
+        tokio::spawn(async move {
+            while heard.recv().await.is_some() {
+                let _ = Self::changed(&emitter).await;
+            }
+        });
+        start(Command::new(program).arg(command), task, watched, news)
+            .await
+            .map_err(failed)
     }
 
     #[zbus(signal)]
@@ -213,14 +265,20 @@ mod tests {
             command
         };
         let failure = shell("echo first >&2; echo no display >&2; echo note: more >&2; exit 1");
-        let error = start(&mut { failure }, used.start()).await.unwrap_err();
-        assert_eq!(error, "no display");
-        assert_eq!(start(&mut shell("exit 0"), used.start()).await, Ok(()));
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("layout.toml");
+        let (news, mut heard) = unbounded_channel();
+        let run = |mut command: Command| {
+            let (task, news) = (used.start(), news.clone());
+            let watched = Watched::new(file.clone());
+            async move { start(&mut command, task, watched, news).await }
+        };
+        assert_eq!(run(failure).await.unwrap_err(), "no display");
+        assert_eq!(run(shell("exit 0")).await, Ok(()));
         assert!(used.ends().is_some());
-        assert_eq!(
-            start(&mut shell("exec sleep 2"), used.start()).await,
-            Ok(())
-        );
+        assert!(heard.try_recv().is_err());
+        let words = format!("sleep 1.5; echo > {}; exec sleep 1", file.display());
+        assert_eq!(run(shell(&words)).await, Ok(()));
         assert!(used.ends().is_none());
         timeout(START * 5, async {
             while used.ends().is_none() {
@@ -229,5 +287,7 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(heard.try_recv().is_ok());
+        assert!(heard.try_recv().is_err());
     }
 }

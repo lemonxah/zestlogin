@@ -17,10 +17,12 @@ use zestlogin::battery::Battery;
 use zestlogin::board::Press;
 use zestlogin::config::{Config, Keyboard, ScreenKeyboard};
 use zestlogin::conversation::{self, Order};
+use zestlogin::design::{Design, Panels};
 use zestlogin::ended::{Ended, Report};
 use zestlogin::keyboard::{self, Layout};
-use zestlogin::look::{Background, Backgrounds, Look};
+use zestlogin::look::{Background, Backgrounds, Look, Shape};
 use zestlogin::memory::Memory;
+use zestlogin::own::Own;
 use zestlogin::palette::Palette;
 use zestlogin::power::Power;
 use zestlogin::protocol::News;
@@ -115,7 +117,7 @@ impl Screen {
         let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
             Font::with_name("Fira Sans"),
             Pixels(16.0),
-            Some("tiny-skia"),
+            Some(&std::env::var("ZESTLOGIN_RENDERER").unwrap_or("tiny-skia".into())),
         ))
         .expect("a software renderer");
         let size = Size::new(1600.0, 900.0);
@@ -289,9 +291,19 @@ impl Screen {
 
     fn assert_unmoved(&mut self, before: &[(String, Rectangle)], what: &str) {
         let now = self.places();
+        let is_close = |one: &Rectangle, other: &Rectangle| {
+            let apart = [
+                one.x - other.x,
+                one.y - other.y,
+                one.width - other.width,
+                one.height - other.height,
+            ];
+            apart.iter().all(|by| by.abs() < 0.01)
+        };
         for place in before {
             assert!(
-                now.contains(place),
+                now.iter()
+                    .any(|(words, area)| *words == place.0 && is_close(area, &place.1)),
                 "{what}: {place:?} is not where it was: {now:?}"
             );
         }
@@ -327,9 +339,13 @@ impl Screen {
     }
 
     fn save(&mut self, name: &str) {
-        let Some(folder) = std::env::var_os("ZESTLOGIN_PICTURES") else {
-            return;
-        };
+        if let Some(folder) = std::env::var_os("ZESTLOGIN_PICTURES") {
+            let file = Path::new(&folder).join(format!("{name}.png"));
+            self.drawn().save(file).unwrap();
+        }
+    }
+
+    fn drawn(&mut self) -> image::RgbaImage {
         self.app.instant += Duration::from_secs(1);
         let size = self.size;
         let pixels = self.interface(|interface, renderer| {
@@ -353,10 +369,23 @@ impl Screen {
                 iced::Color::BLACK,
             )
         });
-        image::RgbaImage::from_raw(size.width as u32, size.height as u32, pixels)
-            .unwrap()
-            .save(Path::new(&folder).join(format!("{name}.png")))
-            .unwrap();
+        image::RgbaImage::from_raw(size.width as u32, size.height as u32, pixels).unwrap()
+    }
+
+    fn wear(&mut self, shape: impl Into<Shape>) {
+        self.app.plain.shape = shape.into();
+        for user in self.app.users.clone() {
+            let look = Look {
+                shape: self.app.plain.shape.clone(),
+                ..self.app.looks.remove(&user.name).unwrap_or_default()
+            };
+            self.send(Message::Loaded(user.name, Box::new(look)));
+        }
+    }
+
+    fn resize(&mut self, width: f32, height: f32) {
+        self.size = Size::new(width, height);
+        self.send(Message::Resized(self.main, self.size));
     }
 
     fn dress(&mut self) {
@@ -379,6 +408,7 @@ impl Screen {
                     ..Backgrounds::default()
                 },
                 picture: None,
+                shape: self.app.plain.shape.clone(),
                 ..Look::default()
             };
             self.send(Message::Loaded(user.name, Box::new(look)));
@@ -577,41 +607,191 @@ fn a_session_is_chosen_with_the_mouse_and_with_the_keyboard() {
     assert!(screen.shows("Sway") && !screen.shows("Hyprland"));
 }
 
+const SIZES: [(f32, f32); 3] = [(1920.0, 1080.0), (1024.0, 600.0), (1080.0, 1920.0)];
+
+fn every_design_and_size() -> impl Iterator<Item = (Design, f32, f32)> {
+    let sizes = |design| SIZES.map(|(width, height)| (design, width, height));
+    Design::ALL.into_iter().flat_map(sizes)
+}
+
 #[test]
 fn nothing_moves_when_lists_and_notes_appear() {
-    for (width, height) in [(1920.0, 1080.0), (1024.0, 600.0), (1080.0, 1920.0)] {
+    for (design, width, height) in every_design_and_size() {
+        let name = format!("{} {width}", design.name());
         let mut screen = Screen::with(
             StandIn::with([PASSWORD]),
             both(),
             sessions(),
             Memory::default(),
         );
-        screen.size = Size::new(width, height);
-        screen.send(Message::Resized(screen.main, screen.size));
+        screen.wear(design);
+        screen.resize(width, height);
         screen.until(|app| matches!(app.stage, Stage::Asked { .. }));
         let before = screen.places();
         assert!(before.iter().any(|(name, _)| name == "the field"));
 
         screen.click("Hyprland");
         assert!(screen.app.choosing_session && screen.shows("Sway"));
-        screen.assert_unmoved(&before, "the open list");
+        screen.assert_unmoved(&before, &format!("{name}: the open list"));
         screen.press(Named::Escape);
         assert!(!screen.app.choosing_session && !screen.shows("Sway"));
 
         screen.press(Named::F12);
         assert!(screen.shows("Press Shut down again to confirm"));
-        screen.assert_unmoved(&before, "the confirmation");
+        screen.assert_unmoved(&before, &format!("{name}: the confirmation"));
         screen.press(Named::Escape);
 
         screen.app.caps_lock = true;
-        screen.assert_unmoved(&before, "Caps Lock");
+        screen.assert_unmoved(&before, &format!("{name}: Caps Lock"));
         screen.write("apple");
         screen.press(Named::Enter);
         screen.until(|app| app.note.is_some() && matches!(app.stage, Stage::Asked { .. }));
         assert!(screen.shows("Wrong password") && screen.shows("Caps Lock is on"));
         screen.app.shaken = None;
-        screen.assert_unmoved(&before, "the notes");
+        screen.assert_unmoved(&before, &format!("{name}: the notes"));
     }
+}
+
+#[test]
+fn a_session_is_chosen_from_the_list_of_every_design() {
+    for (design, width, height) in every_design_and_size() {
+        let mut screen = Screen::ready([PASSWORD]);
+        screen.wear(design);
+        screen.resize(width, height);
+        screen.click("Hyprland");
+        screen.click("Sway");
+        assert_eq!(screen.app.session, 1, "{} {width}", design.name());
+        assert!(!screen.app.choosing_session);
+    }
+}
+
+#[test]
+fn a_new_design_keeps_what_was_typed() {
+    let mut screen = Screen::ready([PASSWORD]);
+    let mut expected = String::new();
+    for (design, letter) in Design::ALL.into_iter().rev().zip("orange!".chars()) {
+        screen.wear(design);
+        screen.write(&letter.to_string());
+        expected.push(letter);
+        assert_eq!(screen.app.answer, expected, "{}", design.name());
+    }
+}
+
+#[test]
+fn every_panel_is_drawn_with_and_without_a_picture() {
+    for design in Design::ALL {
+        for (has_picture, panels) in [
+            (false, Panels::Frosted),
+            (true, Panels::Frosted),
+            (true, Panels::Solid),
+        ] {
+            let mut screen = full([PASSWORD]);
+            screen.resize(1920.0, 1080.0);
+            screen.wear(design);
+            let before = screen.places();
+            if has_picture {
+                screen.dress();
+                screen.assert_unmoved(&before, &format!("{design:?}: the picture"));
+            }
+            for user in screen.app.users.clone() {
+                let look = screen.app.looks.remove(&user.name).unwrap_or_default();
+                let look = Look { panels, ..look };
+                screen.send(Message::Loaded(user.name, Box::new(look)));
+            }
+            let picture = screen.drawn();
+            let bright = |x: f32, y: f32| {
+                let pixel = picture.get_pixel(x as u32, y as u32).0;
+                pixel[..3].iter().map(|part| i32::from(*part)).sum::<i32>()
+            };
+            let panes = screen.app.plan().panes;
+            assert!(!panes.is_empty(), "{design:?} has no panels");
+            for pane in panes {
+                let (x, y) = (pane.area.center_x(), pane.area.y.round());
+                let edge = (-1..=1).map(|by| bright(x, y + by as f32)).max().unwrap();
+                let inside = bright(x, y + 4.0);
+                assert!(
+                    edge > inside + 20,
+                    "{design:?} {panels:?} {has_picture}: {pane:?} is not drawn: {edge} {inside}"
+                );
+                if panels == Panels::Solid {
+                    let ground = screen.app.look().palette.background.into_rgba8();
+                    let inside = picture.get_pixel(x as u32, y as u32 + 4).0;
+                    assert_eq!(inside[..3], ground[..3], "{design:?}: {pane:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_layout_with_extreme_numbers_is_drawn() {
+    let mut text = String::from("[password]\nplace = { width = 400, height = 56 }\n");
+    text.push_str(
+        "[clock]\nplace = { width = 8000, height = 8000 }\nsize = 900\ndate-size = 900\n",
+    );
+    for at in 0..24 {
+        text.push_str(&format!(
+            "[[panels]]\nplace = {{ left = {}, top = -4000, width = 8000, height = 8000 }}\nradius = 1000\n",
+            at * 300 - 8000
+        ));
+    }
+    for size in [6, 900] {
+        let words = "Workshop ".repeat(20);
+        text.push_str(&format!(
+            "[[texts]]\ntext = \"{words}\"\nsize = {size}\nplace = {{ width = 8000, height = 8000 }}\n"
+        ));
+    }
+    let own = Own::parse(&text).unwrap();
+    let mut screen = full([PASSWORD]);
+    screen.resize(3840.0, 2160.0);
+    screen.wear(Shape::Own(own.into()));
+    screen.dress();
+    screen.save("extreme");
+    screen.write("orange");
+    screen.press(Named::Enter);
+    screen.until_quit();
+    assert!(screen.started().is_some());
+}
+
+#[test]
+fn an_own_layout_is_drawn_and_gives_way_where_it_does_not_fit() {
+    let text = r#"
+        [password]
+        place = { left = 100, bottom = 100, width = 500, height = 60 }
+
+        [user-name]
+        place = { left = 100, bottom = 170, width = 500, height = 40 }
+        align = "left"
+
+        [[texts]]
+        text = "Workshop"
+        place = { right = 80, top = 60, width = 600, height = 90 }
+        align = "right"
+        size = 60
+        colour = "accent"
+    "#;
+    let own = Own::parse(text).unwrap();
+    let mut screen = full([PASSWORD]);
+    screen.resize(1920.0, 1080.0);
+    screen.wear(Shape::Own(own.into()));
+    screen.dress();
+    assert!(screen.shows("Workshop") && screen.shows("Sam Example"));
+    assert!(!screen.shows("Hyprland"));
+    assert_eq!(
+        screen.app.plan().field,
+        Rectangle::new(Point::new(100.0, 920.0), Size::new(500.0, 60.0))
+    );
+    screen.save("own");
+    screen.press(Named::F6);
+    screen.save("own-board");
+    screen.press(Named::F6);
+    screen.write("ora");
+    screen.resize(1080.0, 1920.0);
+    assert!(!screen.shows("Workshop") && screen.shows("Hyprland"));
+    screen.write("nge");
+    screen.press(Named::Enter);
+    screen.until_quit();
+    assert!(screen.started().is_some());
 }
 
 #[test]
@@ -655,7 +835,7 @@ fn typing_goes_to_the_password_after_the_background_appears() {
     let mut screen = Screen::ready([PASSWORD]);
     screen.write("ora");
     screen.dress();
-    assert!(screen.app.frost.is_some());
+    assert!(screen.app.is_frosted());
     screen.write("nge");
     assert_eq!(screen.app.answer, "orange");
 }
@@ -751,21 +931,28 @@ fn the_password_is_not_drawn_as_text() {
 
 #[test]
 fn every_state_fits_every_size() {
-    for (name, width, height) in [
+    let sizes = [
+        ("large", 3840.0, 2160.0),
         ("wide", 2560.0, 1440.0),
         ("usual", 1920.0, 1080.0),
         ("small", 1024.0, 600.0),
         ("upright", 1080.0, 1920.0),
         ("tiny", 200.0, 100.0),
-    ] {
+    ];
+    let all = Design::ALL.into_iter().flat_map(|design| {
+        let sizes = sizes.into_iter();
+        sizes.map(move |(name, width, height)| (design, name, width, height))
+    });
+    for (design, name, width, height) in all {
+        let name = format!("{}-{name}", design.name());
         let mut screen = Screen::with(
             StandIn::with([PASSWORD]),
             both(),
             sessions(),
             Memory::default(),
         );
-        screen.size = Size::new(width, height);
-        screen.send(Message::Resized(screen.main, screen.size));
+        screen.wear(design);
+        screen.resize(width, height);
         screen.save(&format!("{name}-plain"));
         screen.dress();
         screen.until(|app| matches!(app.stage, Stage::Asked { .. }));
@@ -1186,27 +1373,43 @@ fn the_layout_is_shown_and_changed() {
 
 #[test]
 fn the_keyboard_on_the_screen_types() {
-    for (width, height) in [(1920.0, 1080.0), (1024.0, 600.0), (1080.0, 1920.0)] {
+    for (design, width, height) in every_design_and_size() {
+        let name = format!("{}-{width}", design.name());
         let mut screen = full([PASSWORD]);
-        screen.size = Size::new(width, height);
-        screen.send(Message::Resized(screen.main, screen.size));
+        screen.wear(design);
+        screen.resize(width, height);
         let before = screen.places();
         let field = before.iter().find(|(name, _)| name == "the field");
         let field = field.unwrap().1;
+        let plan = screen.app.plan();
+        let is_covered = |area: &Rectangle| {
+            plan.board.intersects(&plan.clock.area) && area.intersects(&plan.clock.area)
+        };
+        let still: Vec<_> = before
+            .iter()
+            .filter(|(_, area)| !is_covered(area))
+            .cloned()
+            .collect();
+        assert!(design == Design::Tiles || still.len() == before.len());
         screen.press(Named::F6);
-        screen.assert_unmoved(&before, "the keyboard");
-        let keys = zestlogin::layout::board(screen.size);
-        assert!(!keys.intersects(&field), "{width}: the field is covered");
+        screen.assert_unmoved(&still, &format!("{name}: the keyboard"));
+        assert!(
+            !plan.board.intersects(&field),
+            "{name}: the field is covered"
+        );
         for letter in ["o", "r", "a", "n", "g", "e"] {
             screen.click(letter);
         }
-        assert_eq!(screen.app.answer, "orange");
+        assert_eq!(screen.app.answer, "orange", "{name}");
         screen.send(Message::Board(Press::Shift));
         screen.click("Q");
         screen.send(Message::Board(Press::Erase));
         screen.dress();
-        screen.save(&format!("board-{width}"));
-        screen.send(Message::Board(Press::Enter));
+        screen.save(&format!("board-{name}"));
+        screen.send(Message::Board(Press::Hide));
+        screen.assert_unmoved(&before, &format!("{name}: the hidden keyboard"));
+        screen.press(Named::F6);
+        screen.click("Log in");
         screen.until_quit();
         assert!(screen.started().is_some());
     }
@@ -1300,7 +1503,7 @@ fn the_screen_is_read_aloud_without_the_password() {
 }
 
 #[test]
-fn every_language_fits_the_panel() {
+fn every_language_fits_every_design() {
     for (language, _) in LANGUAGES {
         let words = Words::of(language, language);
         let now = chrono::Local::now();
@@ -1317,18 +1520,34 @@ fn every_language_fits_the_panel() {
         screen.app = app;
         screen.app.main = main;
         screen.app.layouts = layouts();
-        screen.send(Message::Resized(screen.main, Size::new(1600.0, 900.0)));
+        screen.app.can.speaks = true;
         screen.app.caps_lock = true;
         screen.app.finger = true;
-        screen.dress();
-        let panel = zestlogin::layout::panel(screen.size);
-        for (text, place) in screen.places() {
-            assert!(
-                place.x >= panel.x && place.x + place.width <= panel.x + panel.width,
-                "{language}: {text} is at {place:?}"
-            );
+        for (design, width, height) in every_design_and_size() {
+            let name = format!("{language}-{}-{width}", design.name());
+            screen.wear(design);
+            screen.resize(width, height);
+            if std::env::var_os("ZESTLOGIN_PICTURES").is_some() {
+                screen.dress();
+            }
+            let panes = screen.app.plan().panes;
+            let whole = Rectangle::with_size(screen.size);
+            for (text, place) in screen.places() {
+                let holder = panes.iter().map(|pane| pane.area);
+                let holder = holder
+                    .into_iter()
+                    .find(|area| area.contains(place.center()))
+                    .unwrap_or(whole);
+                assert!(
+                    place.x >= holder.x - 0.5
+                        && place.x + place.width <= holder.x + holder.width + 0.5,
+                    "{name}: {text} is at {place:?}, not in {holder:?}"
+                );
+            }
+            if width > 1900.0 {
+                screen.save(&format!("language-{name}"));
+            }
         }
-        screen.save(&format!("language-{language}"));
     }
 }
 

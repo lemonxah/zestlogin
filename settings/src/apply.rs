@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zestlogin::config::{Config, Mode};
 use zestlogin::configure::{self, Changes};
+use zestlogin::design::{Design, Panels};
 use zestlogin::layout::Fit;
-use zestlogin::look::{self, is_a_monitor};
+use zestlogin::look::{self, Shape, is_a_monitor};
 use zestlogin::palette::Palette;
 use zestwall_engine::{Falling, Settings as Effects};
 
@@ -186,6 +187,7 @@ pub fn sort(facts: &Facts, changes: &Changes) -> Result<Wanted, String> {
             sort_one(facts, id, json, &mut wanted)?;
         }
     }
+    change_layout(facts, changes, &mut wanted.own)?;
     if let Some(json) = changes.get("own.way") {
         change_way(facts, json, &mut wanted.own)?;
     }
@@ -200,6 +202,55 @@ pub fn sort(facts: &Facts, changes: &Changes) -> Result<Wanted, String> {
     Ok(wanted)
 }
 
+fn change_layout(
+    facts: &Facts,
+    changes: &Changes,
+    wanted: &mut look::Changes,
+) -> Result<(), String> {
+    if let Some(json) = changes.get("own.layout-file") {
+        match path("own.layout-file", json)? {
+            Some(file) => {
+                let shape = Shape::read(&file.to_string_lossy())?;
+                if let Shape::Own(own) = &shape {
+                    wanted.kept = Some(own.clone());
+                }
+                wanted.shape = Some(Some(shape));
+            }
+            None if matches!(look::shape(&facts.folder), Some(Shape::Own(_))) => {
+                wanted.shape = Some(None);
+            }
+            None => {}
+        }
+    }
+    let Some(json) = changes.get("own.layout") else {
+        return Ok(());
+    };
+    let name = match json {
+        Json::Null => None,
+        _ => Some(
+            json.as_str()
+                .ok_or("own.layout needs the name of a layout")?,
+        ),
+    };
+    wanted.shape = Some(match name {
+        None => None,
+        Some(name) if name.ends_with(".toml") => None,
+        Some(look::KEPT) => {
+            let own = wanted.kept.clone().or_else(|| look::kept(&facts.folder));
+            Some(Shape::Own(own.ok_or("there is no layout of your own")?))
+        }
+        Some(name) => {
+            let design = Design::named(name);
+            Some(
+                design
+                    .ok_or_else(|| format!("{name} is not a layout"))?
+                    .into(),
+            )
+        }
+    });
+    Ok(())
+}
+
 fn text_of_theme(error: toml::de::Error) -> String {
     format!("the colours cannot be read: {error}")
 }
@@ -209,7 +260,17 @@ fn sort_one(facts: &Facts, id: &str, json: &Json, wanted: &mut Wanted) -> Result
         "own.theme" => {}
         "own.background" => wanted.own.background = Some(path(id, json)?),
         "own.picture" => wanted.own.picture = Some(path(id, json)?),
-        "own.way" | "scene" => {}
+        "own.way" | "own.layout" | "own.layout-file" | "scene" => {}
+        "own.panels" => {
+            let panels = match json {
+                Json::Null => None,
+                _ => {
+                    let named = json.as_str().and_then(Panels::named);
+                    Some(named.ok_or_else(|| format!("{json} does not fit own.panels"))?)
+                }
+            };
+            wanted.own.panels = Some(panels);
+        }
         "arrangement" => {
             configure::arrangement(json)?;
             wanted.everyone.insert(id.into(), json.clone());
@@ -260,8 +321,9 @@ fn sort_one(facts: &Facts, id: &str, json: &Json, wanted: &mut Wanted) -> Result
             };
             wanted.everyone.insert("hidden-users".into(), hidden);
         }
-        "monitor" | "font" | "clock" | "date" | "language" | "other-users" | "fingerprint"
-        | "power-buttons" | "lock-power-buttons" | "screen-keyboard" | "speech" => {
+        "layout" | "panels" | "monitor" | "font" | "clock" | "date" | "language"
+        | "other-users" | "fingerprint" | "power-buttons" | "lock-power-buttons"
+        | "screen-keyboard" | "speech" => {
             wanted.everyone.insert(id.into(), json.clone());
         }
         _ => return Err(format!("{id} is not a setting")),
@@ -329,6 +391,47 @@ mod tests {
 
     fn sorted(facts: &Facts, changes: Json) -> Result<Wanted, String> {
         sort(facts, changes.as_object().unwrap())
+    }
+
+    #[test]
+    fn a_layout_is_chosen_and_an_own_one_is_never_lost() {
+        let folder = tempfile::tempdir().unwrap();
+        let facts = facts(folder.path(), "");
+        let own = |changes| sorted(&facts, changes).map(|wanted| wanted.own);
+        let put = |changes| look::change(&own(changes).unwrap(), &facts.folder).unwrap();
+        let shown = || look::shape(&facts.folder);
+        put(json!({"own.layout": "dock", "own.panels": "solid"}));
+        assert_eq!(shown(), Some(Design::Dock.into()));
+        assert_eq!(look::panels(&facts.folder), Some(Panels::Solid));
+        assert!(own(json!({"own.layout": "own"})).is_err());
+
+        let file = folder.path().join("mine.toml");
+        let mine = zestlogin::own::Own::from_design(Design::Corners);
+        std::fs::write(&file, mine.text().unwrap()).unwrap();
+        let mine = Shape::Own(mine.into());
+        put(json!({"own.layout-file": file}));
+        assert_eq!(shown(), Some(mine.clone()));
+        put(json!({"own.layout-file": null, "own.panels": null}));
+        assert_eq!((shown(), look::panels(&facts.folder)), (None, None));
+        put(json!({"own.layout": "own"}));
+        assert_eq!(shown(), Some(mine.clone()));
+        put(json!({"own.layout": null}));
+        assert_eq!(shown(), None);
+        std::fs::remove_file(look::layout_file(&facts.folder)).unwrap();
+        put(json!({"own.layout-file": file, "own.layout": "tiles"}));
+        assert_eq!(shown(), Some(Design::Tiles.into()));
+        assert!(look::kept(&facts.folder).is_some());
+        for wrong in [
+            json!({"own.layout": "round"}),
+            json!({"own.layout": 3}),
+            json!({"own.panels": "wood"}),
+            json!({"own.layout-file": "mine.toml"}),
+            json!({"own.layout-file": "/none.toml"}),
+        ] {
+            assert!(own(wrong.clone()).is_err(), "{wrong}");
+        }
+        let everyone = sorted(&facts, json!({"layout": "tiles"})).unwrap().everyone;
+        assert_eq!(everyone["layout"], "tiles");
     }
 
     #[test]

@@ -1,3 +1,5 @@
+layout = "classic"
+panels = "frosted"
 background-fit = "auto"
 clock = "%H:%M"
 date = "%A, %-d %B"

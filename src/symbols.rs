@@ -52,6 +52,16 @@ pub static CHARGING: LazyLock<Handle> = symbol!(
 pub static ERASE: LazyLock<Handle> =
     symbol!(r#"<path d="M8.5 6h12v12h-12L3 12zM12 9.5l5 5M17 9.5l-5 5"/>"#);
 pub static SHIFT: LazyLock<Handle> = symbol!(r#"<path d="M12 4.5l7 7.5h-3.5v6.5h-7V12H5z"/>"#);
+pub static WINDOW: LazyLock<Handle> = symbol!(
+    r#"<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 9h18M6 6.8h.01M8.5 6.8h.01"/>"#
+);
+pub static SORT: LazyLock<Handle> = symbol!(r#"<path d="M8 9.5l4-4 4 4M8 14.5l4 4 4-4"/>"#);
+pub static CHECK: LazyLock<Handle> = symbol!(r#"<path d="M5 12.5l4.5 4.5L19 7.5"/>"#);
+pub static ALERT: LazyLock<Handle> =
+    symbol!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.4h.01"/>"#);
+pub static NO_KEYBOARD: LazyLock<Handle> = symbol!(
+    r#"<rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M8 14h8M4 20.5L20 3.5"/>"#
+);
 static MOON: LazyLock<Handle> =
     symbol!(r#"<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>"#);
 static TURN: LazyLock<Handle> = symbol!(r#"<path d="M20 12a8 8 0 1 1-2.6-5.9M20 3.5V8h-4.5"/>"#);

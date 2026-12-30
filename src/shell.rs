@@ -6,7 +6,7 @@ use crate::conversation::{self, Connect, Order};
 use crate::ended::Ended;
 use crate::film::{Film, Playing};
 use crate::layout;
-use crate::look::{Look, Sources};
+use crate::look::{Look, Shape, Sources};
 use crate::memory::Memory;
 use crate::protocol::News;
 use crate::screens::{self, Place, Rows, Told, Wish};
@@ -29,11 +29,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const USERS: &str = "/var/lib/zestlogin/users";
 pub const STATE: &str = "/var/lib/zestlogin/state";
-const PICTURES: &str = "/var/lib/AccountsService/icons";
+pub const PICTURES: &str = "/var/lib/AccountsService/icons";
 const DRIFT: Duration = Duration::from_millis(16);
 const LEVEL: Duration = Duration::from_secs(20);
 
@@ -54,6 +54,7 @@ pub struct Setup {
     pub ended: Option<Ended>,
     pub is_guest: bool,
     pub demo: bool,
+    pub layout: Option<PathBuf>,
 }
 
 pub(crate) struct Shell {
@@ -70,6 +71,7 @@ pub(crate) struct Shell {
     moved: UnboundedSender<u64>,
     unplayable: BTreeSet<u64>,
     demo: bool,
+    trial: Option<(PathBuf, Option<SystemTime>)>,
 }
 
 pub fn font(name: &str) -> Font {
@@ -100,7 +102,7 @@ pub(crate) fn search_path() -> Vec<PathBuf> {
         .unwrap_or_else(|| vec!["/usr/bin".into()])
 }
 
-fn sessions_here(config: &Config) -> Vec<Session> {
+pub(crate) fn sessions_here(config: &Config) -> Vec<Session> {
     let mut found = sessions::list(&Folders::of(config), &search_path());
     if std::env::var("XDG_SEAT").is_ok_and(|seat| !seat.is_empty() && seat != place::SEAT) {
         found.retain(|session| session.kind != Kind::Console);
@@ -147,20 +149,7 @@ impl Shell {
         };
         let orders = talk(Message::News);
         let fingers = talk(Message::Finger);
-        let sources = Sources {
-            users: USERS.into(),
-            pictures: PICTURES.into(),
-            background: setup.config.background.clone(),
-            monitors: setup
-                .config
-                .monitors
-                .iter()
-                .filter_map(|(name, picture)| Some((name.clone(), picture.background.clone()?)))
-                .collect(),
-            fit: setup.config.background_fit,
-            effects: setup.config.effects,
-            theme: setup.config.theme.clone(),
-        };
+        let sources = Sources::of(&setup.config);
         let locks = setup.owner.is_some();
         let (users, sessions) = match setup.owner {
             Some(owner) => (vec![owner.user], vec![owner.session]),
@@ -189,7 +178,13 @@ impl Shell {
             moved,
             unplayable: BTreeSet::new(),
             demo: setup.demo,
+            trial: setup.layout.map(|file| (file, None)),
         };
+        shell.read_the_trial();
+        for user in shell.app.users.clone() {
+            let first = Look::first(&user, &shell.sources);
+            shell.app.looks.insert(user.name, first);
+        }
         shell.app.locks = locks;
         shell.app.can = Abilities {
             changes_layout: shell.link.is_some(),
@@ -229,6 +224,26 @@ impl Shell {
 
     pub(crate) fn titles(&self) -> &BTreeMap<window::Id, String> {
         &self.titles
+    }
+
+    fn read_the_trial(&mut self) {
+        let Some((file, read)) = &mut self.trial else {
+            return;
+        };
+        let changed = std::fs::metadata(&*file)
+            .and_then(|data| data.modified())
+            .ok();
+        if read.is_some() && (*read == changed || changed.is_none()) {
+            return;
+        }
+        *read = changed.or(Some(SystemTime::UNIX_EPOCH));
+        match Shape::read(&file.to_string_lossy()) {
+            Ok(shape) => {
+                self.app.wear(&shape);
+                self.sources.trial = Some(shape);
+            }
+            Err(error) => eprintln!("zestlogin: {error}"),
+        }
     }
 
     fn arrange(&mut self, monitors: Rows) -> Task<Message> {
@@ -310,6 +325,9 @@ impl Shell {
             return windows;
         }
         self.app.instant = Instant::now();
+        if matches!(message, Message::Tick(_)) {
+            self.read_the_trial();
+        }
         let depends = matches!(message, Message::Tick(_) | Message::Finger(..));
         if let Some(own) = self.console.filter(|_| depends) {
             let shown = tty::active().is_none_or(|active| active == own);

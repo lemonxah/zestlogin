@@ -1,9 +1,13 @@
+use crate::config::Config;
+use crate::design::{Content, Design, Pane, Panels, Plan};
 use crate::film::{self, Reel};
 use crate::layout::{self, Fit, Spot};
+use crate::own::Own;
 use crate::palette::Palette;
+use crate::shell::{PICTURES, USERS};
 use crate::users::User;
-use iced::Size;
 use iced::widget::image::Handle;
+use iced::{Rectangle, Size};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
@@ -33,6 +37,12 @@ const FIT: &str = "background.fit";
 const EFFECTS: &str = "effects.toml";
 const THEME: &str = "theme.toml";
 const PICTURE: &str = "picture.jpg";
+const DESIGN: &str = "layout";
+const OWN: &str = "layout.toml";
+const PANELS: &str = "panels";
+pub const KEPT: &str = "own";
+const LARGEST_FROST: f32 = 2048.0;
+const LARGEST_TEXT: u64 = 256 << 10;
 
 #[derive(Debug, Clone)]
 pub struct Background {
@@ -61,8 +71,64 @@ pub struct Backgrounds {
     pub fit: Fit,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    Known(Design),
+    Own(Arc<Own>),
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self::Known(Design::default())
+    }
+}
+
+impl From<Design> for Shape {
+    fn from(design: Design) -> Self {
+        Self::Known(design)
+    }
+}
+
+impl Shape {
+    pub fn read(name: &str) -> Result<Self, String> {
+        if let Some(design) = Design::named(name) {
+            return Ok(Self::Known(design));
+        }
+        if !name.ends_with(".toml") {
+            let known = Design::ALL.map(Design::name).join(", ");
+            return Err(format!(
+                "{name} is not a layout: use {known} or a TOML file"
+            ));
+        }
+        let path = Path::new(name);
+        let length = std::fs::metadata(path).map_err(|error| named(path, &error))?;
+        if length.len() > LARGEST_TEXT {
+            return Err(named(path, &"the file is too large"));
+        }
+        let text = std::fs::read_to_string(path).map_err(|error| named(path, &error))?;
+        let own = Own::parse(&text).map_err(|error| named(path, &error))?;
+        Ok(Self::Own(Arc::new(own)))
+    }
+
+    pub fn plan(&self, window: Size, content: Content) -> Plan {
+        match self {
+            Self::Known(design) => Plan::of(*design, window, content),
+            Self::Own(own) => own.plan(window, content).unwrap_or_else(|| {
+                let design = if window.width < window.height {
+                    Design::Centre
+                } else {
+                    Design::Classic
+                };
+                Plan::of(design, window, content)
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Look {
+    pub shape: Shape,
+    pub panels: Panels,
     pub palette: Palette,
     pub backgrounds: Backgrounds,
     pub effects: Effects,
@@ -78,6 +144,9 @@ pub struct Sources {
     pub fit: Fit,
     pub effects: Effects,
     pub theme: Option<PathBuf>,
+    pub shape: Shape,
+    pub panels: Panels,
+    pub trial: Option<Shape>,
 }
 
 pub fn is_a_monitor(name: &str) -> bool {
@@ -203,8 +272,67 @@ fn handle(picture: RgbaImage) -> Handle {
     Handle::from_rgba(picture.width(), picture.height(), picture.into_raw())
 }
 
+fn own_layout(folder: &Path, read: impl Fn(&Path) -> Option<String>) -> Option<Shape> {
+    let file = folder.join(OWN);
+    let own = Own::parse(&read(&file)?)
+        .inspect_err(|error| eprintln!("zestlogin: {}: {error}", file.display()));
+    Some(Shape::Own(Arc::new(own.ok()?)))
+}
+
+fn shape_of(folder: &Path, read: impl Fn(&Path) -> Option<String>) -> Option<Shape> {
+    let name = read(&folder.join(DESIGN))?;
+    match name.trim() {
+        KEPT => own_layout(folder, read),
+        name => Design::named(name).map(Shape::Known),
+    }
+}
+
+fn plain_read(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+pub fn shape(folder: &Path) -> Option<Shape> {
+    shape_of(folder, plain_read)
+}
+
+pub fn kept(folder: &Path) -> Option<Arc<Own>> {
+    match own_layout(folder, plain_read)? {
+        Shape::Own(own) => Some(own),
+        Shape::Known(_) => None,
+    }
+}
+
+pub fn panels(folder: &Path) -> Option<Panels> {
+    Panels::named(plain_read(&folder.join(PANELS))?.trim())
+}
+
+pub fn layout_file(folder: &Path) -> PathBuf {
+    folder.join(OWN)
+}
+
+impl Sources {
+    pub fn of(config: &Config) -> Self {
+        Self {
+            users: USERS.into(),
+            pictures: PICTURES.into(),
+            background: config.background.clone(),
+            monitors: config
+                .monitors
+                .iter()
+                .filter_map(|(name, picture)| Some((name.clone(), picture.background.clone()?)))
+                .collect(),
+            fit: config.background_fit,
+            effects: config.effects,
+            theme: config.theme.clone(),
+            shape: config.shape(),
+            panels: config.panels,
+            trial: None,
+        }
+    }
+}
+
 impl Look {
-    pub fn load(user: &User, sources: &Sources) -> Self {
+    pub fn first(user: &User, sources: &Sources) -> Self {
         let own = sources.users.join(&user.name);
         let theme = read_owned(&own.join(THEME), user.id)
             .ok()
@@ -216,6 +344,27 @@ impl Look {
                     .ok()
             })
             .unwrap_or_default();
+        let read = |path: &Path| {
+            let mut file = open_owned(path, user.id, LARGEST_TEXT).ok()?;
+            let mut text = String::new();
+            file.read_to_string(&mut text).ok()?;
+            Some(text)
+        };
+        let panels = read(&own.join(PANELS)).and_then(|name| Panels::named(name.trim()));
+        Self {
+            panels: panels.unwrap_or(sources.panels),
+            shape: sources
+                .trial
+                .clone()
+                .or_else(|| shape_of(&own, read))
+                .unwrap_or_else(|| sources.shape.clone()),
+            palette,
+            ..Self::default()
+        }
+    }
+
+    pub fn load(user: &User, sources: &Sources) -> Self {
+        let own = sources.users.join(&user.name);
         let mut backgrounds = own_backgrounds(&own, user.id);
         if backgrounds.every.is_none() && backgrounds.monitors.is_empty() {
             backgrounds = common_backgrounds(sources);
@@ -234,10 +383,10 @@ impl Look {
             .and_then(|bytes| decode(&bytes).ok())
             .map(|picture| handle(square(&picture).into_rgba8()));
         Self {
-            palette,
             backgrounds,
             effects,
             picture,
+            ..Self::first(user, sources)
         }
     }
 }
@@ -252,28 +401,55 @@ fn square(picture: &DynamicImage) -> DynamicImage {
     picture.resize_to_fill(PICTURE_SIDE, PICTURE_SIDE, FilterType::Triangle)
 }
 
-pub fn frost(small: &RgbaImage, window: Size, spot: &Spot) -> Option<Handle> {
-    let picture = Size::new(small.width() as f32, small.height() as f32);
-    if window.width < 1.0 || window.height < 1.0 || picture.width < 1.0 || picture.height < 1.0 {
-        return None;
-    }
-    let panel = layout::panel(window);
-    let (width, height) = (panel.width as u32, panel.height as u32);
+pub fn soften(small: &RgbaImage) -> RgbaImage {
+    imageops::fast_blur(small, small.height().max(1) as f32 / 40.0)
+}
+
+pub fn light(small: &RgbaImage, part: Rectangle) -> Option<f32> {
+    const ACROSS: u32 = 16;
+    const DOWN: u32 = 8;
+    let (width, height) = small.dimensions();
     if width == 0 || height == 0 {
         return None;
     }
-    let part = spot.part(panel, picture);
-    let soft = imageops::fast_blur(small, picture.height / 40.0);
+    let mut sum = 0.0;
+    for row in 0..DOWN {
+        for column in 0..ACROSS {
+            let x = part.x + part.width * (column as f32 + 0.5) / ACROSS as f32;
+            let y = part.y + part.height * (row as f32 + 0.5) / DOWN as f32;
+            let x = ((x.clamp(0.0, 1.0) * width as f32) as u32).min(width - 1);
+            let y = ((y.clamp(0.0, 1.0) * height as f32) as u32).min(height - 1);
+            let [red, green, blue, _] = small.get_pixel(x, y).0;
+            sum += 0.299 * f32::from(red) + 0.587 * f32::from(green) + 0.114 * f32::from(blue);
+        }
+    }
+    Some(sum / (ACROSS * DOWN) as f32 / 255.0)
+}
+
+pub fn frost(soft: &RgbaImage, spot: &Spot, pane: &Pane) -> Option<Handle> {
+    let picture = Size::new(soft.width() as f32, soft.height() as f32);
+    let shown = pane
+        .area
+        .intersection(&Rectangle::with_size(spot.area.size()));
+    let part = (LARGEST_FROST / pane.area.width.max(pane.area.height)).min(1.0);
+    let (width, height) = (
+        (pane.area.width * part) as u32,
+        (pane.area.height * part) as u32,
+    );
+    if shown.is_none() || width == 0 || height == 0 || soft.is_empty() {
+        return None;
+    }
+    let source = spot.part(pane.area, picture);
     let cut = imageops::crop_imm(
-        &soft,
-        (part.x.max(0.0) as u32).min(small.width() - 1),
-        (part.y.max(0.0) as u32).min(small.height() - 1),
-        (part.width as u32).max(1),
-        (part.height as u32).max(1),
+        soft,
+        (source.x.max(0.0) as u32).min(soft.width() - 1),
+        (source.y.max(0.0) as u32).min(soft.height() - 1),
+        (source.width as u32).max(1),
+        (source.height as u32).max(1),
     )
     .to_image();
     let mut full = imageops::resize(&cut, width, height, FilterType::Triangle);
-    round(&mut full, layout::radius(window));
+    round(&mut full, pane.radius * part);
     Some(handle(full))
 }
 
@@ -297,6 +473,8 @@ pub struct Publish {
     pub effects: Option<Effects>,
     pub theme: Option<PathBuf>,
     pub picture: Option<PathBuf>,
+    pub layout: Option<String>,
+    pub panels: Option<Panels>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -307,6 +485,9 @@ pub struct Changes {
     pub effects: Option<Option<Effects>>,
     pub theme: Option<Option<String>>,
     pub picture: Option<Option<PathBuf>>,
+    pub shape: Option<Option<Shape>>,
+    pub panels: Option<Option<Panels>>,
+    pub kept: Option<Arc<Own>>,
 }
 
 fn write(folder: &Path, name: &str, from: &mut impl Read) -> Result<(), String> {
@@ -392,9 +573,19 @@ pub fn theme(folder: &Path) -> Option<String> {
 }
 
 pub fn publish(what: &Publish, folder: &Path) -> Result<(), String> {
+    let shape = match what.layout.as_deref() {
+        Some(KEPT) => {
+            let own = own_layout(folder, plain_read);
+            Some(own.ok_or("there is no layout of your own yet: use a TOML file")?)
+        }
+        Some(name) => Some(Shape::read(name)?),
+        None => None,
+    };
     let mut changes = Changes {
         picture: what.picture.clone().map(Some),
         effects: what.effects.map(Some),
+        shape: shape.map(Some),
+        panels: what.panels.map(Some),
         ..Changes::default()
     };
     if let Some(path) = &what.theme {
@@ -459,6 +650,14 @@ pub fn change(what: &Changes, folder: &Path) -> Result<(), String> {
         })
         .transpose()?;
 
+    let own = match (&what.shape, &what.kept) {
+        (Some(Some(Shape::Own(own))), _) | (_, Some(own)) => {
+            own.check()?;
+            Some(own.text()?)
+        }
+        _ => None,
+    };
+
     std::fs::create_dir_all(folder)
         .and_then(|()| std::fs::set_permissions(folder, Permissions::from_mode(0o755)))
         .map_err(|error| named(folder, &error))?;
@@ -471,6 +670,20 @@ pub fn change(what: &Changes, folder: &Path) -> Result<(), String> {
     }
     if let Some(effects) = &effects {
         replace(EFFECTS, effects.as_ref().map(String::as_bytes))?;
+    }
+    if let Some(own) = &own {
+        replace(OWN, Some(own.as_bytes()))?;
+    }
+    if let Some(shape) = &what.shape {
+        let name = match shape {
+            Some(Shape::Known(design)) => Some(design.name()),
+            Some(Shape::Own(_)) => Some(KEPT),
+            None => None,
+        };
+        replace(DESIGN, name.map(str::as_bytes))?;
+    }
+    if let Some(panels) = what.panels {
+        replace(PANELS, panels.map(|panels| panels.name().as_bytes()))?;
     }
     if let Some(fit) = what.fit {
         replace(FIT, Some(fit.name().as_bytes()))?;
@@ -518,13 +731,25 @@ fn remove(folder: &Path, wanted: impl Fn(&str) -> bool) -> Result<(), String> {
 
 pub fn forget(folder: &Path) -> Result<(), String> {
     remove(folder, |name| {
-        [THEME, PICTURE, EFFECTS].contains(&name) || is_a_background(name)
+        [THEME, PICTURE, EFFECTS, DESIGN, OWN, PANELS].contains(&name) || is_a_background(name)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PANE: Pane = Pane {
+        area: Rectangle {
+            x: 710.0,
+            y: 300.0,
+            width: 500.0,
+            height: 480.0,
+        },
+        radius: 26.0,
+        opacity: 0.6,
+        has_border: true,
+    };
     use image::Rgb;
     use zestwall_engine::Falling;
 
@@ -576,12 +801,55 @@ mod tests {
         assert!(background.reel.is_none());
         assert!(look.picture.is_some());
         let window = Size::new(1920.0, 1080.0);
-        assert!(frost(&background.small, window, &Spot::whole(window)).is_some());
+        assert!(frost(&background.small, &Spot::whole(window), &PANE).is_some());
 
         forget(&sources.users.join("sam")).unwrap();
         let look = Look::load(&user, &sources);
         assert_eq!(look.palette, Palette::default());
         assert!(look.backgrounds.every.is_none());
+    }
+
+    #[test]
+    fn an_own_layout_is_kept_while_another_one_is_used() {
+        let folder = tempfile::tempdir().unwrap();
+        let (user, mut sources) = me(folder.path());
+        let own = sources.users.join("sam");
+        sources.shape = Shape::Known(Design::Dock);
+        sources.panels = Panels::Solid;
+        let shown = || {
+            let look = Look::load(&user, &sources);
+            (look.shape, look.panels)
+        };
+        assert_eq!(shown(), (Shape::Known(Design::Dock), Panels::Solid));
+        let layout = |name: &str| Publish {
+            layout: Some(name.into()),
+            ..Publish::default()
+        };
+        assert!(publish(&layout(KEPT), &own).is_err());
+        assert!(publish(&layout("/none.toml"), &own).is_err());
+
+        let mine = Own::from_design(Design::Corners);
+        let file = folder.path().join("mine.toml");
+        std::fs::write(&file, mine.text().unwrap()).unwrap();
+        let chosen = Publish {
+            panels: Some(Panels::Frosted),
+            ..layout(&file.to_string_lossy())
+        };
+        publish(&chosen, &own).unwrap();
+        let mine = Shape::Own(mine.into());
+        assert_eq!(shown(), (mine.clone(), Panels::Frosted));
+
+        publish(&layout("tiles"), &own).unwrap();
+        assert_eq!(shown().0, Shape::Known(Design::Tiles));
+        assert!(kept(&own).is_some());
+        publish(&layout(KEPT), &own).unwrap();
+        assert_eq!(shown().0, mine);
+
+        std::fs::write(layout_file(&own), "[password]\n").unwrap();
+        assert_eq!(shown().0, Shape::Known(Design::Dock));
+        forget(&own).unwrap();
+        assert!(kept(&own).is_none() && panels(&own).is_none());
+        assert_eq!(shown(), (Shape::Known(Design::Dock), Panels::Solid));
     }
 
     #[test]
@@ -772,7 +1040,7 @@ mod tests {
             height,
             pixels,
             ..
-        }) = frost(&small, window, &Spot::whole(window))
+        }) = frost(&soften(&small), &Spot::whole(window), &PANE)
         else {
             panic!("no picture");
         };
@@ -794,7 +1062,10 @@ mod tests {
             ] {
                 let window = Size::new(window.0, window.1);
                 let whole = Spot::whole(window);
-                frost(&RgbaImage::new(width, height), window, &whole);
+                let small = RgbaImage::new(width, height);
+                frost(&soften(&small), &whole, &PANE);
+                let light = light(&small, Rectangle::with_size(Size::new(1.0, 1.0)));
+                assert_eq!(light, Some(0.0));
             }
         }
     }

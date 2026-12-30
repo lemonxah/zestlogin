@@ -185,6 +185,57 @@ for password in passwords:
 """
 
 
+def layouts(machine):
+    machine.run("cat > dark.png", text=solid(320, 180, (30, 60, 90)))
+    machine.run("zestlogin look --background dark.png")
+    configure(machine, 'layout = "tiles"\n')
+    seen = {}
+
+    def again():
+        machine.run("sudo systemctl enable zestlogin && sudo systemctl reset-failed zestlogin && sudo systemctl restart zestlogin")
+        greeter(machine)
+
+    again()
+    seen["everyone"] = machine.picture("1-everyone")
+    for name in ("classic", "centre", "side-panel", "dock", "tiles", "corners", "big-clock"):
+        machine.run(f"zestlogin look --layout {name}")
+        again()
+        seen[name] = machine.picture(f"2-{name}")
+        assert has_panel(seen[name]), f"{name} is not shown"
+    same = lambda one, other: Path(seen[one]).read_bytes() == Path(seen[other]).read_bytes()
+    names = [name for name in seen if name != "everyone"]
+    twins = [(one, other) for at, one in enumerate(names) for other in names[at + 1 :] if same(one, other)]
+    assert not twins, f"these layouts look the same: {twins}"
+    step(machine, "every layout is shown, each one different")
+
+    machine.run("zestlogin layout corners | sed 's/^name = .*/name = \"Mine\"/' > mine.toml")
+    machine.run("printf '\\n[[texts]]\\ntext = \"Workshop\"\\nsize = 60\\nplace = { width = 700, height = 90 }\\n' >> mine.toml")
+    machine.run("zestlogin look --layout mine.toml --panels solid")
+    again()
+    machine.picture("3-mine")
+    machine.type("orange")
+    machine.press("ret")
+    desktop_of(machine, "tester")
+    time.sleep(1)
+    in_session(machine, "tester", "exec zestlogin lock")
+    locked(machine, "tester", True)
+    time.sleep(2)
+    machine.picture("4-mine-locked")
+    machine.type("orange")
+    machine.press("ret")
+    locked(machine, "tester", False)
+    step(machine, "a layout of the user logs in and unlocks")
+
+    machine.run("echo '[password]' | sudo tee /var/lib/zestlogin/users/tester/layout.toml > /dev/null")
+    end_session(machine, "tester")
+    time.sleep(1)
+    machine.picture("5-broken")
+    machine.type("orange")
+    machine.press("ret")
+    desktop_of(machine, "tester")
+    step(machine, "a broken layout gives way to the one for everyone and the user can log in")
+
+
 def lock(machine):
     machine.run("cat > dark.png", text=solid(320, 180, (30, 60, 90)))
     machine.run("zestlogin look --background dark.png")
@@ -912,7 +963,7 @@ def seats(machine):
     step(machine, "the login screen returns on the second seat")
 
 
-KEYS_OF_ORANGE = [(1136, 682), (869, 682), (669, 735), (1096, 789), (883, 735), (816, 682)]
+KEYS_OF_ORANGE = [(1136, 682), (869, 682), (709, 735), (1096, 789), (923, 735), (816, 682)]
 
 
 def resting(machine):
@@ -937,7 +988,7 @@ def resting(machine):
         machine.touch(x / 1600, y / 900)
     time.sleep(0.5)
     machine.picture("3-typed")
-    machine.touch(1323 / 1600, 735 / 900)
+    machine.touch(1286 / 1600, 842 / 900)
     machine.wait("the session", SEATED, lambda output: "tester user" in output)
     step(machine, "a touch shows the keyboard on the screen, and its keys log in")
 
@@ -1433,7 +1484,7 @@ def perform(number, part, base):
 
 
 base = prepare()
-parts = [part for part in (login, others, lock, restart, monitors, backgrounds, settings, bus, console, endings, switching, hiding, automatic, fingers, x11, seats, resting, speaking, together, secrets, passwordless, imports, gnome, kwallet, security) if part.__name__ in sys.argv[1:] or not sys.argv[1:]]
+parts = [part for part in (login, others, layouts, lock, restart, monitors, backgrounds, settings, bus, console, endings, switching, hiding, automatic, fingers, x11, seats, resting, speaking, together, secrets, passwordless, imports, gnome, kwallet, security) if part.__name__ in sys.argv[1:] or not sys.argv[1:]]
 free = int(next(line for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable")).split()[1])
 with ThreadPoolExecutor(max(1, min(12, free // MEMORY_OF_ONE))) as pool:
     failures = [failure for failure in pool.map(perform, range(len(parts)), parts, [base] * len(parts)) if failure]

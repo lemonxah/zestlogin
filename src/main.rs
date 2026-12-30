@@ -11,12 +11,14 @@ use std::time::Duration;
 use zeroizing_alloc::ZeroAlloc;
 use zestlogin::cli::{self, Command};
 use zestlogin::config::{self, Config};
+use zestlogin::design::Design;
 use zestlogin::ended::Ended;
+use zestlogin::own::Own;
 use zestlogin::screens::Told;
 use zestlogin::service::Orders;
 use zestlogin::shell::{self, Setup};
 use zestlogin::stand_in::{StandIn, Step};
-use zestlogin::{configure, control, lock, look, screens, service, text, worker, x11};
+use zestlogin::{configure, control, lock, look, screens, service, studio, text, worker, x11};
 
 #[global_allocator]
 static MEMORY: ZeroAlloc<System> = ZeroAlloc(System);
@@ -50,7 +52,11 @@ fn main() -> ExitCode {
         Command::Child => worker::child(),
         Command::Greet { config } => greet(&config_file(config)),
         Command::Text => socket().and_then(|socket| text::run(&socket)),
-        Command::Demo { config } => demo(&config_file(config)),
+        Command::Demo { config, layout } => demo(&config_file(config), layout),
+        Command::Layout(design) => layout(design),
+        Command::Design { config } => {
+            own_folder().and_then(|folder| studio::run(Config::load(&config_file(config)), folder))
+        }
         Command::Lock { config } => lock::run(&config_file(config)),
         Command::Look(what) => own_folder().and_then(|folder| look::publish(&what, &folder)),
         Command::ClearLook => own_folder().and_then(|folder| look::forget(&folder)),
@@ -77,6 +83,16 @@ fn own_folder() -> Result<PathBuf, String> {
         return Err("USER is not a user name".into());
     }
     Ok(Path::new(shell::USERS).join(name))
+}
+
+fn layout(design: Option<Design>) -> Result<(), String> {
+    let text = match design {
+        Some(design) => Own::from_design(design).text()?,
+        None => look::kept(&own_folder()?)
+            .ok_or("there is no layout of your own yet")?
+            .text()?,
+    };
+    write!(std::io::stdout(), "{text}").map_err(|error| error.to_string())
 }
 
 fn socket() -> Result<PathBuf, String> {
@@ -118,11 +134,12 @@ fn greet(file: &Path) -> Result<(), String> {
         ended: Ended::of_the_environment(),
         is_guest: std::env::var_os(service::GUEST).is_some(),
         demo: false,
+        layout: None,
     })
     .map_err(|error| error.to_string())
 }
 
-fn demo(file: &Path) -> Result<(), String> {
+fn demo(file: &Path, layout: Option<PathBuf>) -> Result<(), String> {
     let mut stand_in = StandIn::with([Step::Secret("Password: ", "demo")]);
     stand_in.delay = Duration::from_millis(900);
     shell::run(Setup {
@@ -137,6 +154,7 @@ fn demo(file: &Path) -> Result<(), String> {
         ended: None,
         is_guest: false,
         demo: true,
+        layout,
     })
     .map_err(|error| error.to_string())
 }

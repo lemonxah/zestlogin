@@ -273,6 +273,7 @@ pub fn with(config: Config, connect: Connect) -> Result<(), String> {
             ended: None,
             is_guest: false,
             demo: false,
+            layout: None,
         })
     });
     let session = locks

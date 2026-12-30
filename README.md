@@ -67,7 +67,7 @@ It is used from the next start. To go back, disable zestlogin and enable the ear
 
 ## Try it
 
-`zestlogin demo` shows the login screen in a window. The password is `demo`. Nothing is started.
+`zestlogin demo` shows the login screen in a window. The password is `demo`. Nothing is started. `zestlogin demo --layout tiles` shows it with another [layout](#layout).
 
 ## Keys
 
@@ -87,7 +87,7 @@ It is used from the next start. To go back, disable zestlogin and enable the ear
 | F11, twice | Restart |
 | F12, twice | Shut down |
 
-The upper edge of the panel shows the layout of the keyboard and, on laptops, the charge of the battery. Buttons do the same as the keys.
+The status buttons show the layout of the keyboard and, on laptops, the charge of the battery. Buttons do the same as the keys.
 
 The keyboard on the screen appears after a touch. With a mouse, press F6 or its button. A touch screen belongs to the monitor that udev names in `WL_OUTPUT`, otherwise to the built-in one, otherwise to the one with the password field.
 
@@ -112,7 +112,7 @@ The arrangement is used at once and kept in `/var/lib/zestlogin/state/monitors`,
 zestlogin lock
 ```
 
-This locks the running session of your user with the login screen: the same background, colours, picture, effects, clock and main monitor. It runs as your user, does not need the login service and ends when the session is unlocked. Bind it to a key. In a Lua configuration of Hyprland:
+This locks the running session of your user with the login screen: the same layout, background, colours, picture, effects, clock and main monitor. It runs as your user, does not need the login service and ends when the session is unlocked. Bind it to a key. In a Lua configuration of Hyprland:
 
 ```lua
 hl.bind("SUPER + L", hl.dsp.exec_cmd("zestlogin lock"))
@@ -194,6 +194,124 @@ F1 reads the login screen and the lock screen aloud: the user, the session, what
 
 The language of the system in `LANG` or `/etc/locale.conf` is used, for the texts and for the date. There are Afrikaans, Chinese, Czech, Danish, Dutch, English, French, German, Italian, Japanese, Polish, Portuguese, Russian, Spanish, Swedish, Turkish and Ukrainian. `language = "de"` sets another one. Messages of PAM are in the language of PAM. The translations have not been checked by native speakers. They are in `data/languages`.
 
+## Layout
+
+The login screen and the lock screen of a user have the same layout. Each user sets their own. It needs no root access:
+
+```
+zestlogin look --layout side-panel
+zestlogin look --panels solid
+```
+
+| `--layout` | Meaning |
+| --- | --- |
+| `classic`, the default | One panel at the left with everything in it |
+| `centre` | The password in the middle, below the clock |
+| `side-panel` | A panel at the left over the whole height, the clock at the right |
+| `dock` | A bar at the lower edge |
+| `tiles` | A tile for each part |
+| `corners` | The clock, the password, the status and the session in the four corners |
+| `big-clock` | The hours above the minutes at the left, the password at the right |
+| a TOML file | A layout of your own, see below |
+| `own` | The last layout of your own |
+
+`--panels frosted` lets the background shine through the panels, `--panels solid` does not.
+
+On an upright screen, all built-in layouts except `classic` are shown as `centre`. The same happens in a window that is too narrow for them.
+
+### A layout of your own
+
+```
+zestlogin design
+```
+
+This opens a window with the login screen of your user. Parts are moved and resized with the pointer, or with the numbers at the right. The window has every built-in layout as a start, shows the lock screen and other shapes of screens, and saves the layout for your user with "Save and use". Choosing a built-in layout later does not delete it.
+
+| Input | Action |
+| --- | --- |
+| Drag | Move a part, or resize it at its edges. A panel takes the parts on it along |
+| Shift and drag | Move a panel alone |
+| Alt and drag | Do not snap to the edges and middles of other parts |
+| Arrow keys | Move the part by 1, with Shift by 10 |
+| Delete | Remove the part |
+| Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
+| Ctrl+S | Save and use |
+
+The layout is a TOML file. It can also be written by hand and used on another computer:
+
+```
+zestlogin layout corners > mine.toml
+zestlogin demo --layout mine.toml
+zestlogin look --layout mine.toml
+zestlogin layout own > backup.toml
+```
+
+`zestlogin demo --layout` reads the file again whenever it changes. A mistake is written to the terminal, and the last correct version stays.
+
+```toml
+name = "Workshop"
+
+[password]
+place = { left = 80, bottom = 90, width = 460, height = 56 }
+
+[user-name]
+place = { left = 80, bottom = 156, width = 460, height = 36 }
+align = "left"
+
+[clock]
+place = { right = 80, top = 60, width = 800, height = 260 }
+align = "right"
+size = 180
+weight = "light"
+
+[[panels]]
+place = { left = 40, bottom = 40, width = 540, height = 220 }
+radius = 24
+opacity = 0.74
+
+[[texts]]
+text = "Please log out in the evening"
+place = { right = 80, bottom = 60, width = 700, height = 40 }
+align = "right"
+size = 24
+colour = "muted"
+```
+
+All numbers are for a screen that is 1080 high. On other screens everything grows or shrinks with the height.
+
+A `place` has a `width` and a `height`, and says which edges of the screen it keeps its distance to:
+
+| Keys | Position |
+| --- | --- |
+| `left` or `right`, `top` or `bottom` | Distance to this edge |
+| `left` and `right`, `top` and `bottom` | Distance to both edges. The width or height then follows from it |
+| neither | In the middle, moved by `x` or `y` |
+
+| Part | Other keys |
+| --- | --- |
+| `password` | Required. `pill = true` gives it round ends |
+| `messages` | `align`, `size`. Wrong password, Caps Lock and others. Without it they are below the password |
+| `picture` | None |
+| `user-name` | `align`, `size` |
+| `users` | `align`, `names = true` for names below the pictures. The other users, on the login screen |
+| `clock` | `align`, `size`, `date-size`, `weight`, `two-lines = true` for the hours above the minutes |
+| `small-clock` | `align`, `size`. Shown while the keyboard on the screen covers the clock |
+| `status` | `align`, `names`. Battery, other user, speech, keyboard layout and keyboard on the screen |
+| `session` | `box = true` draws a box behind the name |
+| `power` | `align`, `names`. Monitors, suspend, restart and shut down |
+| `keyboard` | None. Where the keyboard on the screen opens |
+| `panels`, up to 24 | `radius`, `opacity` from 0 to 1, `border` |
+| `texts`, up to 12 | `text`, `align`, `size`, `weight`, `colour`: `text`, `muted` or `accent` |
+
+- `align` is `left`, `centre` or `right`. `status` and `power` also take `spread`
+- `weight` is `light`, `normal`, `medium` or `bold`
+- A panel is not shown while everything on it is hidden, such as the other users on the lock screen
+- A part that is left out is not shown. Its [keys](#keys) still work, so F3 chooses another user without `users`
+- `least-width` is the width that the layout needs at a height of 1080. On narrower screens everything shrinks. The default is 1400
+- On an upright screen the layout is used only with `upright = true`, otherwise `centre` is shown
+- The password field is at least 120 wide and 30 high and always whole on the screen. Where it does not fit, `classic` is shown
+- A layout changes where the parts are and how they look. The colours come from the theme, see below
+
 ## Background, colours and picture
 
 Each user sets their own. It needs no root access:
@@ -202,6 +320,8 @@ Each user sets their own. It needs no root access:
 zestlogin look --background wallpaper.png --theme colours.toml --picture me.png
 zestlogin look --clear
 ```
+
+`--clear` removes everything that was set with `zestlogin look`, also the layout of your own.
 
 A background is a JPEG, PNG or WebP picture, a GIF, or a video (MP4, MOV, MKV, WebM, AVI, MPEG-TS, Ogg). GIFs and videos are repeated without sound. They need `ffmpeg` and `bubblewrap`.
 
@@ -243,7 +363,7 @@ They replace the effects that were set before. Without them, the effects stay as
 
 Gas and particles have the colours `accent` and `accent-second` of the theme. Without `accent-second`, a mix of `accent` and `danger` is used. Nothing is drawn while the pointer rests and the trail is gone.
 
-The files are copied to `/var/lib/zestlogin/users/<name>`. Without `--picture`, the picture in `/var/lib/AccountsService/icons` is used.
+The files are copied to `/var/lib/zestlogin/users/<name>`, as is the layout. Without `--picture`, the picture in `/var/lib/AccountsService/icons` is used.
 
 The theme is a TOML file. Every key is optional and other keys are ignored, so a theme of zestfiles can be used:
 
@@ -265,9 +385,9 @@ danger = "#ffa8a3"
 
 The settings app of [zestshell](https://github.com/lemonxah/zestshell) shows the settings of zestlogin as "Login & Lock". `zestshell-settings zestlogin` opens them. zestlogin works without it.
 
-- Your own background, effects, colours and picture, as with `zestlogin look`. They need no password. A preview shows them on your monitors before they are applied. "Try it in a window" shows the saved look, and its password is `demo`.
+- Your own layout, background, effects, colours and picture, as with `zestlogin look`. They need no password. A preview shows them on your monitors before they are applied. "Try it in a window" shows the saved look, and its password is `demo`. "Your own layout" opens the window of `zestlogin design`.
 - With several monitors, the background is one for each, the same on all, one across all, or depends on its shape. A change from one for each to another way removes the backgrounds of the single monitors. If there is no common background, that of the largest monitor is then used.
-- For all users: the arrangement, mode, scale and rotation of the monitors, the keyboard layout, Num Lock, the time, the language, the font, the users that are listed, automatic login, fingerprints, speech, the power buttons, and when the monitors are switched off. They are saved in `/etc/zestlogin/config.toml` and need the password of an administrator. Of these, the lock screen uses the monitor of the password field, the backgrounds of the monitors, the time, the language, the font, fingerprints, speech and its own power buttons. Comments and other keys in the file are kept.
+- For all users: the layout and the panels for users who have not chosen them, the arrangement, mode, scale and rotation of the monitors, the keyboard layout, Num Lock, the time, the language, the font, the users that are listed, automatic login, fingerprints, speech, the power buttons, and when the monitors are switched off. They are saved in `/etc/zestlogin/config.toml` and need the password of an administrator. Of these, the lock screen uses the monitor of the password field, the backgrounds of the monitors, the time, the language, the font, fingerprints, speech and its own power buttons. Comments and other keys in the file are kept.
 
 The settings are described and changed by `/usr/lib/zestlogin/settings`, a program that D-Bus starts as `org.zest.Login` on the session bus of the user. It ends after 30 seconds without use. Changes for all users go to `zestlogin configure`, which polkit starts as root for administrators.
 
@@ -294,6 +414,8 @@ busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DB
 | `power-buttons` | all three | Buttons and keys of the login screen: `"suspend"`, `"restart"`, `"shut-down"` |
 | `lock-power-buttons` | all three | The same for the lock screen |
 | `autologin` | none | User who is logged in at the start, see [Log in automatically](#log-in-automatically) |
+| `layout` | `"classic"` | Layout for users who have not chosen one: a name as for `--layout` above, or the full path of a TOML file that the user `zestlogin` can read |
+| `panels` | `"frosted"` | Panels for users who have not chosen them: `"frosted"` or `"solid"` |
 | `background` | none | Background for users who have not set one: a picture, GIF or video |
 | `background-fit` | `"auto"` | `"auto"`, `"spread"` or `"repeat"`, as for `--fit` above |
 | `effects` | none | Effects for users who have not set them, see below |
@@ -397,7 +519,7 @@ Messages are in the journal: `journalctl -b -t zestlogin`, and those of the sess
 - The compositor of the login screen accepts one program, which it starts itself. There is no socket for others.
 - Only root and the user `zestlogin` can connect to the service. The login screen names a session from the session folders and cannot send a command.
 - Every user can connect to `/run/zestlogin/control`. It lets the user whose session is shown and locked ask for another login screen. Only root can open a lock through it, which the login service does after PAM has accepted the user again. `loginctl unlock-session` does not open the lock.
-- Pictures and themes of users are read by the login screen, not by root.
+- Pictures, themes and layouts of users are read by the login screen, not by root.
 - `zestlogin configure` is the only part of the settings that runs as root. It takes no options, accepts only the settings listed under [Settings app](#settings-app) and checks each value. The login service has no D-Bus interface.
 - GIFs and videos are decoded by `ffmpeg` in a sandbox of `bubblewrap`. It has no network and sees no files except those in `/usr` and the video.
 - The lock screen checks the password in a separate process of your user, with the PAM file `zestlogin-lock`. This process accepts only the password of the user that runs it. The lock screen tells the compositor to unlock only after PAM has accepted.

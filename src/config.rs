@@ -1,4 +1,6 @@
+use crate::design::{Design, Panels};
 use crate::layout::Fit;
+use crate::look::Shape;
 use crate::power::Power;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -159,6 +161,8 @@ pub struct Config {
     pub monitor: Option<String>,
     pub monitors: BTreeMap<String, Picture>,
     pub keyboard: Keyboard,
+    pub layout: String,
+    pub panels: Panels,
     pub background: Option<PathBuf>,
     pub background_fit: Fit,
     pub effects: Effects,
@@ -187,6 +191,8 @@ impl Default for Config {
             monitor: None,
             monitors: BTreeMap::new(),
             keyboard: Keyboard::default(),
+            layout: Design::default().name().into(),
+            panels: Panels::default(),
             background: None,
             background_fit: Fit::Auto,
             effects: Effects::default(),
@@ -239,6 +245,12 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    pub fn shape(&self) -> Shape {
+        Shape::read(&self.layout)
+            .inspect_err(|error| eprintln!("zestlogin: layout: {error}"))
+            .unwrap_or_default()
     }
 
     pub fn load(file: &Path) -> Self {
