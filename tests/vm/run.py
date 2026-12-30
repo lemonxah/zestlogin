@@ -75,6 +75,7 @@ def begin(machine):
 
 
 def end_session(machine, user):
+    desktop_of(machine, user)
     machine.run(f"sudo pkill -u {user} -x Hyprland; sudo pkill -u {user} -x start-hyprland || true")
     greeter(machine)
 
@@ -899,7 +900,7 @@ def seats(machine):
     machine.press_on("second", "ret")
     second = "loginctl list-sessions -j | jq -r '.[] | select(.seat == \"seat1\") | .user + \" \" + .class'"
     machine.wait("the session on the second seat", second, lambda output: "olga user" in output)
-    machine.wait("Hyprland of olga", "pgrep -u olga -x Hyprland")
+    desktop_of(machine, "olga")
     assert "zestlogin greeter" in machine.run(SEATED), "the first seat is affected"
     machine.type("orange")
     machine.press("ret")
@@ -960,6 +961,10 @@ def olga(machine, *passwords):
 
 def leave(machine):
     end_session(machine, "olga")
+    services_end(machine)
+
+
+def services_end(machine):
     machine.wait("the services of the user to end", "pgrep -u olga || echo none", lambda output: output == "none", 30)
 
 
@@ -1066,7 +1071,7 @@ def secrets(machine):
     machine.run("sudo pkill -u olga -x sleep")
     step(machine, "logging out locks it, also when a program of the session is left")
 
-    leave(machine)
+    services_end(machine)
     machine.run("sudo chage -d 0 olga")
     olga(machine, "lemon", "lemon", "quincetree", "quincetree")
     unlocked()
