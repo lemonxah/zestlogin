@@ -1,17 +1,18 @@
-use crate::connected::Connected;
+use crate::connected::{Connected, Shape};
 use crate::facts::{Facts, common_theme};
 use crate::keyboards;
 use chrono::{DateTime, Local};
 use serde_json::{Value as Json, json};
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zestlogin::config::{self, Config, Picture, Rotation, ScreenKeyboard};
 use zestlogin::layout::Fit;
 use zestlogin::look;
 use zestlogin::palette::Palette;
 use zestlogin::power::Power;
 use zestlogin::words::LANGUAGES;
-use zestwall_engine::Falling;
+use zestwall_engine::{Falling, Settings as Effects};
 
 const SCALES: [f64; 9] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0];
 const CLOCKS: [&str; 4] = ["%H:%M", "%H:%M:%S", "%-I:%M %p", "%-I:%M:%S %p"];
@@ -32,6 +33,8 @@ const RESTS: [(u32, &str); 7] = [
     (1800, "After 30 minutes"),
     (0, "Never"),
 ];
+pub const EACH: &str = "each";
+const GLOWING: [&str; 3] = ["accent", "danger", "text"];
 const NAMES: [(&str, &str); 17] = [
     ("af", "Afrikaans"),
     ("cs", "Čeština"),
@@ -119,16 +122,152 @@ fn size(picture: &Picture, monitor: &Connected) -> (f64, f64) {
     )
 }
 
-fn background(id: &str, label: &str, help: &str, still: Option<PathBuf>) -> Json {
+fn shapes(facts: &Facts, config: &Config) -> Vec<Json> {
+    let shape = |monitor: &Connected| {
+        let picture = config.monitors.get(&monitor.name).cloned();
+        let (width, height) = size(&picture.unwrap_or_default(), monitor);
+        json!({
+            "name": monitor.name, "label": monitor.title,
+            "width": width, "height": height,
+        })
+    };
+    facts.connected.iter().map(shape).collect()
+}
+
+fn largest(shapes: &[Json]) -> Option<&str> {
+    let side = |shape: &Json, name: &str| shape[name].as_f64().unwrap_or_default();
+    let area = |shape: &Json| (side(shape, "width") * side(shape, "height")) as i64;
+    let name = |shape: &'_ Json| shape["name"].as_str().map(str::to_owned);
+    let first = shapes
+        .iter()
+        .min_by_key(|shape| (Reverse(area(shape)), name(shape)));
+    first?["name"].as_str()
+}
+
+fn background(id: &str, label: &str, still: Option<PathBuf>, ways: Option<&[&str]>) -> Json {
     let endings: Vec<&str> = PICTURES.into_iter().chain(FILMS).collect();
     json!({
-        "id": id, "label": label, "help": help, "type": "file",
+        "id": id, "label": label, "type": "file", "offers": true,
+        "when": ways.map(|ways| json!({"id": "own.way", "values": ways, "hides": true})),
         "value": still, "picture": still, "endings": endings,
     })
 }
 
 fn plain(number: f32) -> f64 {
     (f64::from(number) * 100.0).round() / 100.0
+}
+
+pub fn trail(effects: Effects) -> Vec<&'static str> {
+    let trails = [
+        ("ripples", effects.ripples),
+        ("gas", effects.gas),
+        ("particles", effects.particles),
+    ];
+    let on = trails.into_iter().filter(|(_, is_on)| *is_on);
+    on.map(|(name, _)| name).collect()
+}
+
+pub fn common_picture(facts: &Facts) -> Option<PathBuf> {
+    let config = Config::parse(&facts.config).unwrap_or_default();
+    let known = facts.known(&config);
+    let shapes = shapes(facts, &config);
+    let main = largest(&shapes);
+    let main = known.iter().filter(|name| Some(name.as_str()) == main);
+    let mut own = main
+        .chain(&known)
+        .filter_map(|name| look::still(&facts.folder, Some(name)));
+    look::still(&facts.folder, None).or_else(|| own.next())
+}
+
+fn way(folder: &Path) -> &'static str {
+    let has_own = look::published(folder)
+        .iter()
+        .any(|name| look::still(folder, Some(name)).is_some());
+    if has_own {
+        EACH
+    } else {
+        look::fit(folder).name()
+    }
+}
+
+fn scene(facts: &Facts, config: &Config, now: &DateTime<Local>) -> Json {
+    let monitors = shapes(facts, config);
+    let names: Vec<&str> = facts
+        .connected
+        .iter()
+        .map(|monitor| monitor.name.as_str())
+        .collect();
+    let has_ways = facts.known(config).len() > 1;
+    let main = config
+        .monitor
+        .as_deref()
+        .filter(|name| names.contains(name))
+        .or_else(|| largest(&monitors));
+    let monitors: Vec<Json> = monitors
+        .iter()
+        .map(|monitor| {
+            let name = monitor["name"].as_str().unwrap_or_default();
+            let mut monitor = monitor.clone();
+            monitor["main"] = (Some(name) == main).into();
+            if has_ways {
+                monitor["opens"] = format!("own.monitors.{name}").into();
+            }
+            monitor
+        })
+        .collect();
+    let user = facts.users.iter().find(|user| user.id == facts.owner);
+    let time = |format: &str| now.format(format).to_string();
+    let signs = |powers: &[Power]| {
+        let known = [
+            (Power::Suspend, "moon"),
+            (Power::Restart, "refresh-cw"),
+            (Power::ShutDown, "power"),
+        ];
+        let shown = known
+            .into_iter()
+            .filter(|(power, _)| powers.contains(power));
+        shown.map(|(_, sign)| sign).collect::<Vec<_>>()
+    };
+    let mut fields = json!({
+        "pointer": "own.effects.pointer",
+        "falling": "own.effects.falling",
+        "amount": "own.effects.amount",
+        "wind": "own.effects.wind",
+        "picture": "own.background",
+        "face": "own.picture",
+        "accent": "own.colours.accent",
+        "danger": "own.colours.danger",
+        "text": "own.colours.text",
+        "muted": "own.colours.text-muted",
+        "raised": "own.colours.surface-raised",
+        "border": "own.colours.border",
+    });
+    if has_ways {
+        fields["way"] = "own.way".into();
+    }
+    json!({
+        "id": "scene", "label": "Preview", "type": "monitors", "fixed": true,
+        "help": "Only yours. Other users have their own look.",
+        "value": facts.arrangement.of(&names), "monitors": monitors,
+        "live": {
+            "fields": fields,
+            "tip": if has_ways {
+                "Move the pointer over the screens to try the effects. Click a screen to change its picture."
+            } else {
+                "Move the pointer over the screen to try the effects."
+            },
+            "card": {
+                "clock": time(&config.clock), "date": time(&config.date),
+                "name": user.map_or("", |user| user.title.as_str()), "ask": "Password",
+                "views": [
+                    {"value": "lock", "label": "Lock", "signs": signs(&config.lock_power_buttons)},
+                    {"value": "login", "label": "Login", "words": facts.session,
+                     "signs": signs(&config.power_buttons)},
+                ],
+                "button": {"id": "preview", "label": "Try it in a window"},
+            },
+        },
+    })
 }
 
 fn effects(facts: &Facts, config: &Config) -> Json {
@@ -138,57 +277,84 @@ fn effects(facts: &Facts, config: &Config) -> Json {
         .into_iter()
         .map(|falling| choice(falling.name(), falling.label()))
         .collect();
+    let trails = [
+        ("ripples", "Waves", "waves"),
+        ("gas", "Gas", "cloud"),
+        ("particles", "Particles", "sparkles"),
+    ];
+    let options = trails.map(|(value, label, sign)| {
+        json!({
+            "value": value, "label": label, "sign": sign,
+        })
+    });
     json!([
-        {"id": "own.effects.ripples", "label": "Waves", "type": "toggle",
-         "help": "The pointer makes waves in the background.",
-         "value": now.ripples, "usual": usual.ripples},
-        {"id": "own.effects.gas", "label": "Gas", "type": "toggle",
-         "help": "The pointer leaves gas in the colours below.",
-         "value": now.gas, "usual": usual.gas},
-        {"id": "own.effects.particles", "label": "Particles", "type": "toggle",
-         "help": "The pointer leaves glowing particles in the colours below.",
-         "value": now.particles, "usual": usual.particles},
-        {"id": "own.effects.falling", "label": "Falling", "type": "choice",
+        {"id": "own.effects.pointer", "label": "What the pointer leaves behind", "type": "several",
+         "value": trail(now), "usual": trail(usual), "options": options},
+        {"id": "own.effects.falling", "label": "What falls", "type": "choice",
          "help": "The pointer blows it away.",
          "value": now.falling.name(), "usual": usual.falling.name(), "options": falling},
         {"id": "own.effects.amount", "label": "Amount", "type": "number",
          "help": "How much falls, and how much gas and how many particles there are.",
          "value": plain(now.amount), "usual": plain(usual.amount),
-         "min": 0.0, "max": 4.0, "step": 0.1},
+         "min": 0.0, "max": 4.0, "step": 0.1, "unit": "×"},
         {"id": "own.effects.wind", "label": "Wind", "type": "number",
          "value": plain(now.wind), "usual": plain(usual.wind),
-         "min": 0.0, "max": 3.0, "step": 0.1},
+         "min": 0.0, "max": 3.0, "step": 0.1, "unit": "×"},
     ])
 }
 
-fn own_page(facts: &Facts, config: &Config) -> Json {
+fn own_page(facts: &Facts, config: &Config, now: &DateTime<Local>) -> Json {
     let folder = &facts.folder;
-    let mut backgrounds = vec![background(
-        "own.background",
-        "All monitors",
-        "Shown on every monitor without a background of its own.",
-        look::still(folder, None),
-    )];
-    let fit = look::fit(folder);
-    backgrounds.push(json!({
-        "id": "own.fit", "label": "With several monitors", "type": "choice",
-        "value": fit.name(), "usual": Fit::default().name(),
-        "options": [
-            choice(Fit::Auto.name(), "Decide by the shape of the background"),
-            choice(Fit::Spread.name(), "One background over all monitors"),
-            choice(Fit::Repeat.name(), "The whole background on each monitor"),
-        ],
-    }));
     let monitors = facts.known(config);
+    let common = look::still(folder, None);
+    let mut backgrounds = Vec::new();
     if monitors.len() > 1 {
+        let way_now = way(folder);
+        let ways = [
+            (EACH, "Each", "Every screen has its own picture."),
+            (
+                Fit::Repeat.name(),
+                "Same",
+                "Every screen shows the whole picture.",
+            ),
+            (
+                Fit::Spread.name(),
+                "Across",
+                "One picture over all screens.",
+            ),
+            (
+                Fit::Auto.name(),
+                "Auto",
+                "The shape of the picture decides.",
+            ),
+        ];
+        let ways = ways.map(|(value, label, note)| {
+            json!({
+                "value": value, "label": label, "note": note,
+            })
+        });
+        backgrounds.push(json!({
+            "id": "own.way", "label": "Screens", "type": "choice", "spread": true,
+            "value": way_now, "usual": Fit::default().name(), "options": ways,
+        }));
+        let every = common_picture(facts);
+        let shared = Fit::ALL.map(Fit::name);
+        backgrounds.push(background(
+            "own.background",
+            "Picture",
+            every,
+            Some(&shared),
+        ));
         backgrounds.extend(monitors.iter().map(|name| {
             background(
                 &format!("own.monitors.{name}"),
-                &facts.title(name),
-                "",
+                &format!("Picture on {name}"),
                 look::still(folder, Some(name)),
+                Some(&[EACH]),
             )
         }));
+    } else {
+        backgrounds.push(background("own.background", "Picture", common, None));
     }
     let portrait = look::portrait(folder);
     let theme = look::theme(folder);
@@ -198,57 +364,76 @@ fn own_page(facts: &Facts, config: &Config) -> Json {
     };
     let common = common_theme(config);
     let usual = texts(common.as_deref());
-    let now = texts(theme.as_deref().or(common.as_deref()));
+    let now_texts = texts(theme.as_deref().or(common.as_deref()));
     let file = theme.is_some().then(|| look::theme_file(folder));
     let mut colours = vec![json!({
         "id": "own.theme", "label": "Colour file", "type": "file",
-        "help": "A TOML file with colours, such as a theme of zestfiles. It replaces the colours below.",
+        "help": "A TOML file with colours, such as a theme of zestfiles. It replaces all colours here.",
         "value": file, "endings": ["toml"],
     })];
-    colours.extend(COLOURS.iter().map(|(name, label)| {
+    let colour = |(name, label): &(&str, &str)| {
         json!({
             "id": format!("own.colours.{name}"), "label": label, "type": "colour",
-            "value": now[name], "usual": usual[name],
+            "value": now_texts[name], "usual": usual[name],
         })
-    }));
+    };
+    let (seen, others): (Vec<_>, Vec<_>) =
+        COLOURS.iter().partition(|(name, _)| GLOWING.contains(name));
+    colours.extend(seen.into_iter().map(colour));
+    let others: Vec<Json> = others.into_iter().map(colour).collect();
     let note = if facts.films {
         "Pictures, GIFs and videos."
     } else {
         "Pictures. GIFs and videos need ffmpeg and bubblewrap, which are not installed."
     };
+    let mut own = vec![json!({
+        "id": "own.picture", "label": "Your picture", "type": "file", "round": true,
+        "value": portrait, "picture": portrait, "endings": PICTURES,
+    })];
+    own.extend(colours);
     json!({
         "title": "Your look",
-        "note": "How the login screen looks when your name is selected, and how your lock screen looks. Other users have their own.",
+        "columns": true,
         "groups": [
+            {"fields": [scene(facts, config, now)]},
             {"title": "Background", "note": note, "fields": backgrounds},
             {"title": "Effects", "fields": effects(facts, config)},
-            {"title": "You", "fields": [
-                {"id": "own.picture", "label": "Your picture", "type": "file",
-                 "value": portrait, "picture": portrait, "endings": PICTURES},
-                {"id": "preview", "label": "Preview", "type": "action", "button": "Open",
-                 "help": "Shows the saved login screen in a window. The password is \"demo\"."},
-            ]},
-            {"title": "Colours", "fields": colours},
+            {"title": "You and your colours", "fields": own},
+            {"title": "Other colours", "fields": others},
         ],
     })
 }
 
-fn monitor_group(name: &str, facts: &Facts, config: &Config) -> Json {
+fn modes(monitor: Option<&Connected>, current: Option<&str>) -> (Vec<Json>, Option<&'static str>) {
+    let modes = monitor.map_or(&[][..], |monitor| &monitor.modes);
+    let is_whole = |text: &str| modes.iter().any(|mode| mode.text() == text);
+    let has_rates = modes.iter().all(|mode| mode.rate.is_some()) && current.is_none_or(is_whole);
+    let mut sorted: Vec<&Shape> = modes.iter().collect();
+    let first = |shape: &Shape| {
+        let same = |other: &Shape| (other.width, other.height) == (shape.width, shape.height);
+        modes.iter().position(same)
+    };
+    sorted.sort_by_key(|shape| (first(shape), shape.rate));
+    let options = sorted.into_iter().map(|mode| {
+        let size = format!("{} × {}", mode.width, mode.height);
+        match mode.rate {
+            Some(rate) if has_rates => {
+                json!({"value": mode.text(), "label": rate.to_string(), "group": size})
+            }
+            Some(rate) => choice(mode.text(), format!("{size}, {rate} Hz")),
+            None => choice(mode.text(), size),
+        }
+    });
+    let options = with_current(options.collect(), current);
+    let has_rates = has_rates && !options.is_empty();
+    (options, has_rates.then_some("Refresh rate in Hz"))
+}
+
+fn monitor_item(name: &str, facts: &Facts, config: &Config) -> Json {
     let picture = config.monitors.get(name).cloned().unwrap_or_default();
     let connected = facts.connected.iter().find(|monitor| monitor.name == name);
     let mode = picture.mode.map(|mode| mode.text());
-    let modes = connected.map_or(&[][..], |monitor| &monitor.modes);
-    let modes = modes
-        .iter()
-        .map(|mode| {
-            let size = format!("{} × {}", mode.width, mode.height);
-            let label = match mode.rate {
-                Some(rate) => format!("{size}, {rate} Hz"),
-                None => size,
-            };
-            choice(mode.text(), label)
-        })
-        .collect();
+    let (modes, second) = modes(connected, mode.as_deref());
     let scale = picture.scale.0;
     let mut scales = SCALES.to_vec();
     if !scales.contains(&scale) {
@@ -257,34 +442,51 @@ fn monitor_group(name: &str, facts: &Facts, config: &Config) -> Json {
     }
     let scales: Vec<Json> = scales
         .iter()
-        .map(|scale| choice(scale.to_string(), format!("{} %", (scale * 100.0).round())))
+        .map(|scale| choice(scale.to_string(), format!("{}%", (scale * 100.0).round())))
         .collect();
     let turns: Vec<Json> = Rotation::ALL
         .iter()
         .map(|rotation| {
-            let label = match rotation {
-                Rotation::None => "Not turned",
-                Rotation::Quarter => "90° clockwise",
-                Rotation::Half => "Upside down",
-                Rotation::ThreeQuarters => "270° clockwise",
+            let (label, sign) = match rotation {
+                Rotation::None => ("Not turned", "monitor"),
+                Rotation::Quarter => ("90° clockwise", "monitor-right"),
+                Rotation::Half => ("Upside down", "monitor-down"),
+                Rotation::ThreeQuarters => ("270° clockwise", "monitor-left"),
             };
-            choice(rotation.degrees().to_string(), label)
+            json!({"value": rotation.degrees().to_string(), "label": label, "sign": sign})
         })
         .collect();
     let id = |part: &str| format!("monitors.{name}.{part}");
+    let model = connected.and_then(|monitor| monitor.title.clone());
+    let state = connected.is_none().then_some("Not connected");
     json!({
-        "title": facts.title(name),
-        "admin": true,
-        "fields": [
-            {"id": id("mode"), "label": "Resolution", "type": "choice", "value": mode,
-             "unset": "Chosen by the monitor",
-             "options": with_current(modes, mode.as_deref())},
-            {"id": id("scale"), "label": "Scale", "type": "choice", "value": scale.to_string(),
-             "usual": "1", "options": scales},
-            {"id": id("rotation"), "label": "Rotation", "type": "choice",
-             "value": picture.rotation.degrees().to_string(),
-             "usual": "0", "options": turns},
-        ],
+        "id": format!("monitors.{name}"),
+        "title": model.as_deref().unwrap_or(name),
+        "named": true,
+        "about": name,
+        "state": state,
+        "sign": "monitor",
+        "on": connected.is_some(),
+        "buttons": connected.map(|_| json!([{
+            "id": id("main"), "label": "Ask for the password here", "other": "Asks for the password",
+            "sets": {"id": "monitor", "value": name},
+        }])).unwrap_or_else(|| json!([])),
+        "tabs": [{"title": "", "groups": [
+            {"title": "Picture", "admin": true, "fields": [
+                {"id": id("mode"), "label": "Resolution", "type": "choice", "value": mode,
+                 "unset": "Chosen by the monitor", "second": second, "spread": true,
+                 "options": modes},
+            ]},
+            {"title": "Size", "admin": true, "fields": [
+                {"id": id("scale"), "label": "Scale", "type": "choice", "value": scale.to_string(),
+                 "usual": "1", "spread": true, "options": scales},
+            ]},
+            {"title": "Position", "admin": true, "fields": [
+                {"id": id("rotation"), "label": "Rotation", "type": "choice",
+                 "value": picture.rotation.degrees().to_string(),
+                 "usual": "0", "spread": true, "options": turns},
+            ]},
+        ]}],
     })
 }
 
@@ -299,23 +501,28 @@ fn monitors_page(facts: &Facts, config: &Config) -> Json {
         .map(|name| choice(*name, facts.title(name)))
         .collect();
     let mut fields = Vec::new();
-    if names.len() > 1 {
-        let shapes: Vec<Json> = facts
-            .connected
-            .iter()
-            .map(|monitor| {
-                let picture = config.monitors.get(&monitor.name).cloned();
-                let (width, height) = size(&picture.unwrap_or_default(), monitor);
-                json!({
-                    "name": monitor.name, "label": monitor.title,
-                    "width": width, "height": height,
-                })
+    let has_desk = !names.is_empty();
+    if has_desk {
+        let shapes = shapes(facts, config);
+        let main = largest(&shapes).map(str::to_owned);
+        let monitors: Vec<Json> = shapes
+            .into_iter()
+            .map(|mut monitor| {
+                let name = monitor["name"].as_str().unwrap_or_default().to_owned();
+                monitor["main"] = (Some(&name) == main.as_ref()).into();
+                monitor["opens"] = format!("monitors.{name}").into();
+                monitor["picture"] = json!(look::still(&facts.folder, Some(&name)));
+                monitor
             })
             .collect();
         fields.push(json!({
             "id": "arrangement", "label": "Arrangement", "type": "monitors",
             "help": "Where the monitors stand on your desk. F4 on the login screen changes the same arrangement.",
-            "value": facts.arrangement.of(&names), "monitors": shapes,
+            "value": facts.arrangement.of(&names), "monitors": monitors, "main": "monitor",
+            "live": {"values": {
+                "way": look::fit(&facts.folder).name(),
+                "picture": look::still(&facts.folder, None),
+            }},
         }));
     }
     fields.push(json!({
@@ -329,19 +536,26 @@ fn monitors_page(facts: &Facts, config: &Config) -> Json {
         .iter()
         .map(|(seconds, label)| choice(seconds.to_string(), *label))
         .collect();
-    fields.push(json!({
+    let rest = json!({
         "id": "screen-off-after", "label": "Turn off", "type": "choice",
         "help": "When nobody uses the login screen. A key, the pointer or a touch turns the monitors on.",
         "value": rest, "usual": Config::default().screen_off_after.to_string(),
         "options": with_current(rests, Some(&rest)),
-    }));
-    let mut groups = vec![json!({"title": "All monitors", "admin": true, "fields": fields})];
+    });
     let known = facts.known(config);
-    groups.extend(known.iter().map(|name| monitor_group(name, facts, config)));
+    let items: Vec<Json> = known
+        .iter()
+        .map(|name| monitor_item(name, facts, config))
+        .collect();
     json!({
         "title": "Monitors",
         "note": "For the login screen. The lock screen only uses the password field setting and the backgrounds. The monitors of your desktop stay as they are.",
-        "groups": groups,
+        "picker": has_desk.then_some("arrangement"),
+        "items": items,
+        "groups": [
+            {"admin": true, "fields": fields},
+            {"title": "All monitors", "admin": true, "fields": [rest]},
+        ],
     })
 }
 
@@ -478,7 +692,7 @@ pub fn describe(facts: &Facts, now: &DateTime<Local>) -> Json {
         "protocol": 1,
         "problem": problem,
         "pages": [
-            own_page(facts, &config),
+            own_page(facts, &config, now),
             monitors_page(facts, &config),
             input_page(facts, &config, now),
             users_page(facts, &config),
@@ -509,6 +723,9 @@ mod tests {
         assert_eq!(value("keyboard"), "us intl");
         assert_eq!(value("users"), json!(["sam"]));
         assert_eq!(value("own.colours.accent"), "#8cc4ff");
+        assert_eq!(value("own.way"), "auto");
+        assert_eq!(value("own.effects.pointer"), json!([]));
+        assert_eq!(value("scene"), json!([["DP-3", "DP-1"]]));
         assert_eq!(value("screen-off-after"), "300");
         assert_eq!(value("autologin"), Json::Null);
         assert_eq!(
@@ -518,7 +735,7 @@ mod tests {
         for (id, field) in &fields {
             assert_eq!(
                 field["admin"] == true,
-                !id.starts_with("own.") && id != "preview",
+                !id.starts_with("own.") && id != "scene",
                 "{id}"
             );
             if field["type"] == "choice" && !field["value"].is_null() {
@@ -529,6 +746,56 @@ mod tests {
                 assert!(is_there, "the value of {id} is not an option");
             }
         }
+    }
+
+    #[test]
+    fn the_preview_uses_fields_that_exist() {
+        let folder = tempfile::tempdir().unwrap();
+        let description = describe(&facts(folder.path(), ""), &Local::now());
+        let fields = fields(&description);
+        let live = &fields["scene"]["live"];
+        for (role, id) in live["fields"].as_object().unwrap() {
+            assert!(fields.contains_key(id.as_str().unwrap()), "{role}: {id}");
+        }
+        let monitors = fields["scene"]["monitors"].as_array().unwrap();
+        let main: Vec<_> = monitors.iter().filter(|one| one["main"] == true).collect();
+        assert_eq!(main.len(), 1);
+        assert_eq!(main[0]["name"], "DP-3");
+        for monitor in monitors {
+            assert!(fields.contains_key(monitor["opens"].as_str().unwrap()));
+        }
+        let card = &live["card"];
+        assert_eq!(card["name"], "Sam Example");
+        assert_eq!(card["views"][1]["words"], "zestwm");
+        assert_eq!(card["button"]["id"], "preview");
+    }
+
+    #[test]
+    fn one_monitor_has_no_way_to_choose() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut facts = facts(folder.path(), "");
+        facts.connected.truncate(1);
+        let fields = fields(&describe(&facts, &Local::now()));
+        assert!(!fields.contains_key("own.way"));
+        assert!(!fields.contains_key("own.monitors.DP-1"));
+        assert!(fields.contains_key("own.background"));
+        assert!(fields["scene"]["live"]["fields"].get("way").is_none());
+    }
+
+    #[test]
+    fn own_pictures_mean_each() {
+        let folder = tempfile::tempdir().unwrap();
+        let facts = facts(folder.path(), "");
+        std::fs::create_dir_all(&facts.folder).unwrap();
+        std::fs::write(facts.folder.join("background.fit"), "spread").unwrap();
+        assert_eq!(way(&facts.folder), "spread");
+        assert_eq!(common_picture(&facts), None);
+        let own = facts.folder.join("monitor-DP-1.jpg");
+        std::fs::write(&own, "").unwrap();
+        let known = look::still(&facts.folder, Some("DP-1"));
+        assert_eq!(known, Some(own.clone()));
+        assert_eq!(way(&facts.folder), EACH);
+        assert_eq!(common_picture(&facts), Some(own));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::connected::{self, Connected};
 use crate::keyboards::{self, Layout};
+use nix::unistd::getuid;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,6 +20,8 @@ pub struct Facts {
     pub layouts: Vec<Layout>,
     pub fonts: Vec<String>,
     pub users: Vec<User>,
+    pub owner: u32,
+    pub session: Option<String>,
     pub films: bool,
 }
 
@@ -49,6 +52,8 @@ impl Facts {
             layouts: keyboards::list(),
             fonts: fonts(),
             users: users::list(&[]),
+            owner: getuid().as_raw(),
+            session: std::env::var("XDG_CURRENT_DESKTOP").ok(),
             films: ["/usr/bin/ffmpeg", "/usr/bin/bwrap"]
                 .iter()
                 .all(|program| Path::new(program).exists()),

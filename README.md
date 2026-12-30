@@ -265,7 +265,8 @@ danger = "#ffa8a3"
 
 The settings app of [zestshell](https://github.com/lemonxah/zestshell) shows the settings of zestlogin as "Login & Lock". `zestshell-settings zestlogin` opens them. zestlogin works without it.
 
-- Your own background, effects, colours and picture, as with `zestlogin look`. They need no password.
+- Your own background, effects, colours and picture, as with `zestlogin look`. They need no password. A preview shows them on your monitors before they are applied. "Try it in a window" shows the saved look, and its password is `demo`.
+- With several monitors, the background is one for each, the same on all, one across all, or depends on its shape. A change from one for each to another way removes the backgrounds of the single monitors. If there is no common background, that of the largest monitor is then used.
 - For all users: the arrangement, mode, scale and rotation of the monitors, the keyboard layout, Num Lock, the time, the language, the font, the users that are listed, automatic login, fingerprints, speech, the power buttons, and when the monitors are switched off. They are saved in `/etc/zestlogin/config.toml` and need the password of an administrator. Of these, the lock screen uses the monitor of the password field, the backgrounds of the monitors, the time, the language, the font, fingerprints, speech and its own power buttons. Comments and other keys in the file are kept.
 
 The settings are described and changed by `/usr/lib/zestlogin/settings`, a program that D-Bus starts as `org.zest.Login` on the session bus of the user. It ends after 30 seconds without use. Changes for all users go to `zestlogin configure`, which polkit starts as root for administrators.

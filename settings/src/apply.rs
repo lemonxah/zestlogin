@@ -1,4 +1,4 @@
-use crate::describe::COLOURS;
+use crate::describe::{COLOURS, EACH, common_picture, trail};
 use crate::facts::{Facts, common_theme};
 use serde_json::{Map, Value as Json};
 use std::io::Write;
@@ -50,6 +50,52 @@ fn inner<'a>(changes: &'a mut Changes, name: &str) -> Result<&'a mut Changes, St
         .ok_or_else(|| format!("{name} is not a group"))
 }
 
+fn change_trails(effects: &mut Effects, usual: Effects, json: &Json) -> Result<(), String> {
+    let wrong = || format!("{json} does not fit own.effects.pointer");
+    let trails: Vec<&str> = match json {
+        Json::Null => trail(usual),
+        Json::Array(all) => {
+            let all: Option<Vec<&str>> = all.iter().map(Json::as_str).collect();
+            all.ok_or_else(wrong)?
+        }
+        _ => return Err(wrong()),
+    };
+    let known = ["ripples", "gas", "particles"];
+    if trails.iter().any(|name| !known.contains(name)) {
+        return Err(wrong());
+    }
+    let has = |name: &str| trails.contains(&name);
+    effects.ripples = has("ripples");
+    effects.gas = has("gas");
+    effects.particles = has("particles");
+    Ok(())
+}
+
+fn change_way(facts: &Facts, json: &Json, wanted: &mut look::Changes) -> Result<(), String> {
+    let name = json.as_str().unwrap_or(Fit::Auto.name());
+    let known = facts.known(&Config::parse(&facts.config).unwrap_or_default());
+    let still = |name: Option<&str>| look::still(&facts.folder, name);
+    if name == EACH {
+        wanted.background = None;
+        let common = still(None);
+        for monitor in known {
+            if still(Some(&monitor)).is_none() && !wanted.monitors.contains_key(&monitor) {
+                wanted.monitors.insert(monitor, common.clone());
+            }
+        }
+        return Ok(());
+    }
+    let fit = Fit::ALL.into_iter().find(|fit| fit.name() == name);
+    wanted.fit = Some(fit.ok_or_else(|| format!("{name} is not a way to show pictures"))?);
+    if wanted.background.is_none() && still(None).is_none() {
+        let shown = common_picture(facts);
+        wanted.background = shown.map(Some);
+    }
+    let all = known.into_iter().chain(look::published(&facts.folder));
+    wanted.monitors = all.map(|monitor| (monitor, None)).collect();
+    Ok(())
+}
+
 fn change_effect(
     effects: &mut Effects,
     usual: Effects,
@@ -61,14 +107,8 @@ fn change_effect(
         Json::Null => Ok(usual),
         _ => json.as_f64().map(|number| number as f32).ok_or_else(wrong),
     };
-    let toggle = |usual: bool| match json {
-        Json::Null => Ok(usual),
-        _ => json.as_bool().ok_or_else(wrong),
-    };
     match name {
-        "ripples" => effects.ripples = toggle(usual.ripples)?,
-        "gas" => effects.gas = toggle(usual.gas)?,
-        "particles" => effects.particles = toggle(usual.particles)?,
+        "pointer" => change_trails(effects, usual, json)?,
         "falling" => {
             effects.falling = match json {
                 Json::Null => usual.falling,
@@ -146,6 +186,9 @@ pub fn sort(facts: &Facts, changes: &Changes) -> Result<Wanted, String> {
             sort_one(facts, id, json, &mut wanted)?;
         }
     }
+    if let Some(json) = changes.get("own.way") {
+        change_way(facts, json, &mut wanted.own)?;
+    }
     wanted.own.effects = effects
         .map(Effects::checked)
         .map(|effects| (effects != common).then_some(effects));
@@ -166,11 +209,7 @@ fn sort_one(facts: &Facts, id: &str, json: &Json, wanted: &mut Wanted) -> Result
         "own.theme" => {}
         "own.background" => wanted.own.background = Some(path(id, json)?),
         "own.picture" => wanted.own.picture = Some(path(id, json)?),
-        "own.fit" => {
-            let name = json.as_str().unwrap_or(Fit::Auto.name());
-            let fit = Fit::ALL.into_iter().find(|fit| fit.name() == name);
-            wanted.own.fit = Some(fit.ok_or_else(|| format!("{name} is not a way to fit"))?);
-        }
+        "own.way" | "scene" => {}
         "arrangement" => {
             configure::arrangement(json)?;
             wanted.everyone.insert(id.into(), json.clone());
@@ -345,7 +384,7 @@ mod tests {
         let wanted = sorted(
             &facts,
             json!({
-                "own.background": "/a.png", "own.monitors.DP-1": null, "own.fit": "spread",
+                "own.background": "/a.png", "own.way": "spread", "scene": [["DP-1"]],
                 "own.colours.accent": "#ffb779",
                 "users": ["kim"], "monitors.DP-3.scale": "1.25", "monitors.DP-3.rotation": "90",
                 "keyboard": "us intl", "num-lock": "on", "autologin": "sam",
@@ -354,7 +393,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wanted.own.background, Some(Some("/a.png".into())));
-        assert_eq!(wanted.own.monitors, [("DP-1".into(), None)].into());
+        let cleared = [("DP-1".into(), None), ("DP-3".into(), None)];
+        assert_eq!(wanted.own.monitors, cleared.into());
         assert_eq!(wanted.own.fit, Some(Fit::Spread));
         assert_eq!(
             wanted.own.theme,
@@ -374,21 +414,48 @@ mod tests {
     }
 
     #[test]
+    fn each_monitor_starts_with_the_common_picture() {
+        let folder = tempfile::tempdir().unwrap();
+        let facts = facts(folder.path(), "");
+        std::fs::create_dir_all(&facts.folder).unwrap();
+        let common = facts.folder.join("background.jpg");
+        std::fs::write(&common, "").unwrap();
+        let own = |changes| sorted(&facts, changes).unwrap().own;
+        let each = own(json!({"own.way": "each", "own.monitors.DP-1": "/b.png"}));
+        let wanted = [
+            ("DP-1".into(), Some("/b.png".into())),
+            ("DP-3".into(), Some(common.clone())),
+        ];
+        assert_eq!(each.monitors, wanted.into());
+        assert_eq!((each.background, each.fit), (None, None));
+
+        std::fs::remove_file(&common).unwrap();
+        let big = facts.folder.join("monitor-DP-3.jpg");
+        std::fs::write(&big, "").unwrap();
+        let same = own(json!({"own.way": "repeat"}));
+        assert_eq!(same.background, Some(Some(big)));
+        assert_eq!(same.fit, Some(Fit::Repeat));
+        assert!(same.monitors.values().all(Option::is_none));
+        let other = own(json!({"own.way": "repeat", "own.background": "/c.png"}));
+        assert_eq!(other.background, Some(Some("/c.png".into())));
+    }
+
+    #[test]
     fn effects_like_those_of_everyone_are_not_kept() {
         let folder = tempfile::tempdir().unwrap();
         let facts = facts(folder.path(), "[effects]\nfalling = \"snow\"\n");
         let own = |changes| sorted(&facts, changes).unwrap().own.effects;
-        let effects = own(json!({"own.effects.ripples": true, "own.effects.amount": 9}));
+        let effects = own(json!({"own.effects.pointer": ["ripples"], "own.effects.amount": 9}));
         let effects = effects.unwrap().unwrap();
         assert!(effects.ripples);
         assert_eq!((effects.falling, effects.amount), (Falling::Snow, 4.0));
         assert_eq!(own(json!({"own.effects.falling": "snow"})), Some(None));
         assert_eq!(own(json!({"own.effects.falling": null})), Some(None));
-        assert_eq!(own(json!({"own.fit": "auto"})), None);
-        let trail = json!({"own.effects.gas": true, "own.effects.particles": true});
+        assert_eq!(own(json!({"own.way": "auto"})), None);
+        let trail = json!({"own.effects.pointer": ["gas", "particles"]});
         let effects = own(trail).unwrap().unwrap();
         assert!(effects.gas && effects.particles && !effects.ripples);
-        let usual = json!({"own.effects.gas": null, "own.effects.particles": false});
+        let usual = json!({"own.effects.pointer": null});
         assert_eq!(own(usual), Some(None));
     }
 
@@ -436,11 +503,14 @@ mod tests {
             json!({"own.colours.accent": "blue"}),
             json!({"own.colours.sidebar": "#ffffff"}),
             json!({"own.monitors.a/b": "/a.png"}),
-            json!({"own.fit": "tile"}),
+            json!({"own.way": "tile"}),
+            json!({"own.fit": "auto"}),
             json!({"own.effects.falling": "frogs"}),
             json!({"own.effects.wind": "strong"}),
             json!({"own.effects.fog": true}),
-            json!({"own.effects.gas": "blue"}),
+            json!({"own.effects.pointer": "gas"}),
+            json!({"own.effects.pointer": ["fog"]}),
+            json!({"own.effects.pointer": [1]}),
             json!({"monitors.DP-1.mode": "big"}),
             json!({"arrangement": [["a b"]]}),
             json!({"users": "sam"}),

@@ -19,7 +19,8 @@ pub fn facts(folder: &Path, config: &str) -> Facts {
         modes,
         preferred: 0,
     };
-    let user = |name: &str, title: &str| User {
+    let user = |name: &str, title: &str, id| User {
+        id,
         name: name.into(),
         title: title.into(),
         ..User::default()
@@ -40,7 +41,9 @@ pub fn facts(folder: &Path, config: &str) -> Facts {
             "! layout\n us English (US)\n! variant\n intl us: English (intl.)\n",
         ),
         fonts: vec!["Fira Sans".into()],
-        users: vec![user("sam", "Sam Example"), user("kim", "kim")],
+        users: vec![user("sam", "Sam Example", 1000), user("kim", "kim", 1001)],
+        owner: 1000,
+        session: Some("zestwm".into()),
         films: true,
     }
 }
@@ -49,7 +52,11 @@ pub fn fields(description: &Json) -> BTreeMap<String, Json> {
     let list = |json: &Json, name: &str| json[name].as_array().unwrap().clone();
     let mut found = BTreeMap::new();
     for page in list(description, "pages") {
-        for group in list(&page, "groups") {
+        let items = page["items"].as_array().cloned().unwrap_or_default();
+        let tabs = items.iter().flat_map(|item| list(item, "tabs"));
+        let inside = tabs.flat_map(|tab| list(&tab, "groups"));
+        let groups: Vec<Json> = list(&page, "groups").into_iter().chain(inside).collect();
+        for group in groups {
             for mut field in list(&group, "fields") {
                 field["admin"] = group["admin"].clone();
                 let id = field["id"].as_str().unwrap().to_owned();
