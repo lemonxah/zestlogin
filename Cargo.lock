@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "pam_zestsecrets"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nix 0.32.0",
  "zeroize",
@@ -5517,7 +5517,7 @@ checksum = "1b5564c80013ee0edbfc4e4d7d66d1a5a44b8adaffbf0103069f51ce0efc5031"
 
 [[package]]
 name = "zestlogin"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "iced",
@@ -5542,7 +5542,7 @@ dependencies = [
 
 [[package]]
 name = "zestlogin-compositor"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "calloop 0.14.5",
  "rustix 1.1.7",
@@ -5554,7 +5554,7 @@ dependencies = [
 
 [[package]]
 name = "zestlogin-settings"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "drm",
@@ -5570,7 +5570,7 @@ dependencies = [
 
 [[package]]
 name = "zestsecrets"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes",
  "argon2",
