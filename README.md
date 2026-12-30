@@ -416,7 +416,7 @@ busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DB
 | `autologin` | none | User who is logged in at the start, see [Log in automatically](#log-in-automatically) |
 | `layout` | `"classic"` | Layout for users who have not chosen one: a name as for `--layout` above, or the full path of a TOML file that the user `zestlogin` can read |
 | `panels` | `"frosted"` | Panels for users who have not chosen them: `"frosted"` or `"solid"` |
-| `background` | none | Background for users who have not set one: a picture, GIF or video |
+| `background` | `/usr/share/backgrounds/zest/lime-peel.jpg` of `zest-wallpapers`, if it is installed | Background for users who have not set one: a picture, GIF or video. `""` is no background |
 | `background-fit` | `"auto"` | `"auto"`, `"spread"` or `"repeat"`, as for `--fit` above |
 | `effects` | none | Effects for users who have not set them, see below |
 | `theme` | none | Colours for users who have not set them |

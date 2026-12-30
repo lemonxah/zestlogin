@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use zestwall_engine::Settings as Effects;
 
 pub const FILE: &str = "/etc/zestlogin/config.toml";
+const USUAL_BACKGROUND: &str = "/usr/share/backgrounds/zest/lime-peel.jpg";
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(try_from = "String")]
@@ -247,6 +248,18 @@ impl Config {
         Ok(config)
     }
 
+    pub fn common_background(&self) -> Option<PathBuf> {
+        self.background_or(Path::new(USUAL_BACKGROUND))
+    }
+
+    fn background_or(&self, usual: &Path) -> Option<PathBuf> {
+        match &self.background {
+            Some(none) if none.as_os_str().is_empty() => None,
+            Some(own) => Some(own.clone()),
+            None => usual.is_file().then(|| usual.to_owned()),
+        }
+    }
+
     pub fn shape(&self) -> Shape {
         Shape::read(&self.layout)
             .inspect_err(|error| eprintln!("zestlogin: layout: {error}"))
@@ -280,6 +293,18 @@ mod tests {
         assert_eq!(Config::load(&file), Config::default());
         std::fs::write(&file, "clokc = \"%H\"\n").unwrap();
         assert_eq!(Config::load(&file), Config::default());
+    }
+
+    #[test]
+    fn the_usual_background_is_used_until_one_is_chosen() {
+        let folder = tempfile::tempdir().unwrap();
+        let usual = folder.path().join("usual.jpg");
+        let with = |text: &str| Config::parse(text).unwrap().background_or(&usual);
+        assert_eq!(with(""), None);
+        std::fs::write(&usual, "").unwrap();
+        assert_eq!(with(""), Some(usual.clone()));
+        assert_eq!(with("background = \"\""), None);
+        assert_eq!(with("background = \"/a.png\""), Some("/a.png".into()));
     }
 
     #[test]

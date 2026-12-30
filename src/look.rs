@@ -315,7 +315,7 @@ impl Sources {
         Self {
             users: USERS.into(),
             pictures: PICTURES.into(),
-            background: config.background.clone(),
+            background: config.common_background(),
             monitors: config
                 .monitors
                 .iter()
