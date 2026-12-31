@@ -2,7 +2,7 @@
 %{!?cargo_target:%global cargo_target target}
 
 Name:           zestlogin
-Version:        0.1.5
+Version:        0.1.6
 Release:        1%{?dist}
 Summary:        Login service with a graphical login screen
 

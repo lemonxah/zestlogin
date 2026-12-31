@@ -1,7 +1,7 @@
 pkgbase=zestlogin
 pkgname=('zestlogin' 'zestsecrets')
-pkgver=0.1.5
-_tag=v0.1.5
+pkgver=0.1.6
+_tag=v0.1.6
 pkgrel=1
 arch=('x86_64')
 url="https://github.com/lemonxah/zestlogin"
