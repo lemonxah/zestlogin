@@ -43,7 +43,7 @@ pub fn facts(folder: &Path, config: &str) -> Facts {
         fonts: vec!["Fira Sans".into()],
         users: vec![user("sam", "Sam Example", 1000), user("kim", "kim", 1001)],
         owner: 1000,
-        session: Some("zestwm".into()),
+        session: Some("Zest".into()),
         films: true,
     }
 }

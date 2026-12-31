@@ -465,6 +465,7 @@ fn own_page(facts: &Facts, config: &Config, now: &DateTime<Local>) -> Json {
     own.extend(colours);
     json!({
         "title": "Your look",
+        "first": true,
         "columns": true,
         "groups": [
             {"fields": [scene(facts, config, now)]},
@@ -622,6 +623,7 @@ fn monitors_page(facts: &Facts, config: &Config) -> Json {
         .collect();
     json!({
         "title": "Monitors",
+        "first": true,
         "note": "For the login screen. The lock screen only uses the password field setting and the backgrounds. The monitors of your desktop stay as they are.",
         "picker": has_desk.then_some("arrangement"),
         "items": items,
@@ -803,6 +805,10 @@ mod tests {
         let description = describe(&facts(folder.path(), config), &Local::now());
         assert_eq!(description["protocol"], 1);
         assert_eq!(description["problem"], Json::Null);
+        let pages = description["pages"].as_array().unwrap();
+        let first = pages.iter().filter(|page| page["first"] == true);
+        let first: Vec<&Json> = first.map(|page| &page["title"]).collect();
+        assert_eq!(first, ["Your look", "Monitors"]);
         let fields = fields(&description);
         let value = |id: &str| fields[id]["value"].clone();
         assert_eq!(value("arrangement"), json!([["DP-3", "DP-1"]]));
@@ -856,7 +862,7 @@ mod tests {
         }
         let card = &live["card"];
         assert_eq!(card["name"], "Sam Example");
-        assert_eq!(card["views"][1]["words"], "zestwm");
+        assert_eq!(card["views"][1]["words"], "Zest");
         assert_eq!(card["button"]["id"], "preview");
     }
 
